@@ -2,7 +2,7 @@
 
 Analisa e refatora código Java legado com o Grok Build, com prova de que o comportamento não mudou e com limite de gasto por execução.
 
-Em construção. Por enquanto existe a etapa 0, que confere se a máquina tem o que a factory precisa.
+Em construção. Já existem a etapa 0, que confere se a máquina tem o que a factory precisa, e o grafo entre repos.
 
 ## Etapa 0: conferir a máquina
 
@@ -43,8 +43,46 @@ A compilação roda com as permissões do seu usuário, como um `mvn compile` no
 - O codeburn busca preços de modelos na internet. Se você usa o aplicativo do Grok Build, ele também baixa o seu próprio uso com o login do aplicativo. Para impedir isso, defina `CODEBURN_CURSOR_SYNC=0`.
 - O arquivo `~/.factory/check/resumo.txt` traz versões, modelos, valores e contagens. Ele não traz caminhos, nomes de projeto nem código. Os erros completos aparecem só no terminal.
 
+## Grafo entre repos
+
+Junta os índices de vários projetos em um só banco e liga quem chama a quem responde, por Kafka, REST e gRPC.
+
+```bash
+python3 factory.py grafo ~/repos/pedidos ~/repos/cobranca
+python3 factory.py impacto Calculo#total
+```
+
+O primeiro comando compila cada projeto em um clone temporário e grava `~/.factory/grafo.db`, em SQLite. Passe sempre todos os repos, porque o grafo é refeito do zero. Se um deles falhar, o grafo anterior fica como estava. Se um repo usa a biblioteca de outro, instale a biblioteca antes com `mvn install`.
+
+O segundo comando mostra quem é afetado por uma mudança, inclusive em outro repo:
+
+```
+CobrancaController#cobrar  cobranca .../CobrancaController.java:11  (usa)
+  CobrancaApi#cobrar  cobranca .../CobrancaApi.java:14  (define o contrato)
+    CobrancaClient#cobrar  pedidos .../CobrancaClient.java:10  (REST POST /api/cobrancas/{})
+      PedidoService#fechar  pedidos .../PedidoService.java:16  (usa)
+```
+
+| Tipo | Quem chama | Quem responde | Liga quando |
+|---|---|---|---|
+| Kafka | `KafkaTemplate`, `ProducerRecord` | `@KafkaListener` | O nome do tópico é igual |
+| REST | Feign, `@HttpExchange`, `RestClient`, `WebClient`, `RestTemplate` | Anotações do Spring MVC | O verbo e o caminho batem, em repos diferentes |
+| gRPC | Os stubs gerados | As classes que estendem o `ImplBase` | O serviço e o método são os mesmos |
+
+O nome do tópico e da rota pode estar em um texto, em uma constante ou no `application.yml` e `application.properties`. Nomes que só existem no ambiente aparecem em `não resolvido`, e nunca são adivinhados. O comando também lista o que ficou sem destino ou sem origem nesses repos.
+
+O que o grafo ainda não vê:
+
+- Spring Cloud Stream, `@SendTo` e listeners por `topicPattern`.
+- O endereço do serviço. Se dois repos têm a mesma rota, a chamada aparece como `ambíguo`. Se só um tem, ele é ligado, mesmo que a chamada vá para outro sistema.
+- Valores trocados por perfil (`application-prod.yml`) ou por variável de ambiente. Vale o valor do arquivo principal ou o padrão escrito no código.
+- Chamadas por reflexão ou montadas em tempo de execução.
+
 ## Testes
 
 ```bash
 python3 -m unittest
+FACTORY_E2E=1 python3 -m unittest test_graph.Examples
 ```
+
+O segundo comando compila os dois projetos de `exemplos/` e confere cada ligação. Ele precisa de Maven, JDK 21 ou mais novo e internet.

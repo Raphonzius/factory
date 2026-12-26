@@ -1,0 +1,7 @@
+# o sufixo -dlt parece com o tópico, mas é outro
+topicos:
+  criado: pedido-criado   # comentário
+  cancelado: "${PREFIXO:pedido}-cancelado"
+  ambiente: ${TOPICO_SECRETO}
+cobranca:
+  url: http://cobranca:8080
