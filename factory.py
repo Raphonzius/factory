@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Software factory, etapa 0: confere se a máquina tem o que a factory precisa.
+
+  factory.py check [--repo CAMINHO] [--model NOME]... [--mvn-arg ARG]... [--skip grok|gasto|indice]...
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import date, timedelta
+from pathlib import Path
+
+HOME = Path(os.environ.get("FACTORY_HOME", Path.home() / ".factory"))
+CODEBURN = "codeburn@0.9.29"
+SCIP_JAVA = "0.14.2"
+POM = f"""<project><modelVersion>4.0.0</modelVersion>
+<groupId>factory</groupId><artifactId>scip</artifactId><version>1</version>
+<dependencies><dependency><groupId>org.scip-code</groupId><artifactId>scip-java</artifactId>
+<version>{SCIP_JAVA}</version></dependency></dependencies></project>
+"""
+
+
+class Failure(Exception):
+    """public pode ser compartilhado; detail pode ter caminho ou nome de projeto."""
+
+    def __init__(self, public, detail=""):
+        super().__init__(public)
+        self.public, self.detail = public, detail
+
+
+def run(cmd, timeout, cwd=None, env=None):
+    exe = shutil.which(cmd[0], path=(env or os.environ).get("PATH"))
+    if not exe:
+        raise Failure(f"`{Path(cmd[0]).name}` não está instalado ou não está no PATH")
+    try:
+        # stdin fechado: nenhuma ferramenta pode ficar esperando resposta
+        return subprocess.run([exe, *cmd[1:]], cwd=cwd, env=env, timeout=timeout, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        raise Failure(f"`{Path(cmd[0]).name}` não terminou em {timeout} s")
+    except OSError as e:  # por exemplo, um script cujo interpretador foi removido
+        raise Failure(f"`{Path(cmd[0]).name}` está instalado, mas não abre", str(e))
+
+
+def tail(r, n=1500):
+    return (r.stdout + r.stderr).strip()[-n:]
+
+
+# --- leitura das saídas ---
+
+def read_stream(lines):
+    """Lê o streaming-json do grok. Custo ausente é None, nunca zero."""
+    out = {"cost": None, "tokens": None, "per_response": 0, "error": None}
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        kind = event.get("type")
+        if kind == "usage":
+            out["per_response"] += 1
+        elif kind == "error":
+            out["error"] = str(event.get("message", "erro sem mensagem"))
+        if kind in ("end", "error"):
+            out["tokens"] = (event.get("usage") or {}).get("total_tokens")
+            if not event.get("cost_is_partial") and not event.get("usage_is_incomplete"):
+                out["cost"] = event.get("total_cost_usd")
+    return out
+
+
+def read_spend(export):
+    """Guarda só totais por modelo e por tipo de tarefa. O export também traz projetos e comandos."""
+    period = export["periods"][0]
+    pick = lambda rows, keys: [{k: row.get(k) for k in keys} for row in rows]
+    return {
+        "currency": export["currency"]["code"],
+        "cost": export["summary"][0]["cost"],
+        "models": pick(period["models"], ("model", "cost", "apiCalls", "inputTokens",
+                                          "outputTokens", "cacheReadTokens")),
+        "activity": pick(period["activity"], ("activity", "cost", "turns")),
+    }
+
+
+def fields(data):
+    """Campos de uma mensagem protobuf: (número, valor)."""
+    pos = 0
+
+    def varint():
+        nonlocal pos
+        value = shift = 0
+        while True:
+            if pos >= len(data):
+                raise ValueError("índice truncado")
+            byte = data[pos]
+            pos += 1
+            value |= (byte & 127) << shift
+            if byte < 128:
+                return value
+            shift += 7
+
+    while pos < len(data):
+        key = varint()
+        wire = key & 7
+        if wire == 0:
+            yield key >> 3, varint()
+            continue
+        if wire not in (1, 2, 5):
+            raise ValueError("arquivo não é um índice SCIP")
+        size = varint() if wire == 2 else {1: 8, 5: 4}[wire]
+        if pos + size > len(data):
+            raise ValueError("índice truncado")
+        yield key >> 3, data[pos:pos + size]
+        pos += size
+
+
+def indexed_files(data):
+    """Caminhos dos documentos de um .scip (Index.documents = 2, Document.relative_path = 1)."""
+    return {bytes(value).decode() for number, doc in fields(memoryview(data)) if number == 2
+            for n, value in fields(doc) if n == 1}
+
+
+# --- checagens: devolvem (estado, linhas compartilháveis, detalhe local) ---
+
+def check_grok(args):
+    public, detail, state = [], "", "ok"
+    version = run(["grok", "--version"], 60)
+    found = re.search(r"\d+\.\d+[\w.-]*", version.stdout)
+    public.append(f"versão: {found.group() if found else 'não identificada'}")
+    models = run(["grok", "models"], 60)
+    if models.returncode:
+        state = "aviso"
+        public.append("`grok models` falhou")
+    detail += "grok models:\n" + tail(models, 4000)
+    for model in args.model or [None]:
+        cmd = ["grok", "-p", "Responda apenas: ok", "--output-format", "streaming-json",
+               "--no-subagents", "--disable-web-search", "--tools", "read_file",
+               "--max-turns", "1", "--no-auto-update"]
+        name = model or "modelo padrão"
+        with tempfile.TemporaryDirectory() as empty:  # pasta vazia: nenhum código vai no contexto
+            r = run(cmd + (["-m", model] if model else []), 180, cwd=empty)
+        got = read_stream(r.stdout.splitlines())
+        if r.returncode or got["error"]:
+            state = "falha"
+            public.append(f"{name}: a chamada falhou")
+            detail += f"\n{name}:\n{got['error'] or tail(r)}"
+        elif got["cost"] is None and got["tokens"] is None:
+            state = "falha"
+            public.append(f"{name}: respondeu sem informar custo nem tokens")
+        else:
+            cost = "custo não informado" if got["cost"] is None else f"US$ {got['cost']:.4f}"
+            tokens = "tokens não informados" if got["tokens"] is None else f"{got['tokens']} tokens"
+            public.append(f"{name}: {cost}, {tokens}, {got['per_response']} aviso(s) de uso durante a execução")
+            if state == "ok" and (got["cost"] is None or not got["per_response"]):
+                state = "aviso"
+    return state, public, detail
+
+
+def check_gasto(args):
+    since = (date.today() - timedelta(days=30)).isoformat()
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp) / "gasto.json"
+        r = run(["npx", "--yes", CODEBURN, "export", "-f", "json", "--provider", "grok",
+                 "--from", since, "-o", str(target)], 600)
+        if r.returncode or not target.exists():
+            raise Failure("o codeburn não gerou o relatório (ele pede Node 22.15 ou mais novo)", tail(r))
+        try:
+            spend = read_spend(json.loads(target.read_text(encoding="utf-8")))
+        except (ValueError, KeyError, IndexError) as e:
+            raise Failure("o formato do relatório do codeburn mudou", repr(e))
+    if not spend["models"]:
+        return "aviso", ["nenhum uso do Grok encontrado em 30 dias"], ""
+    money = spend["currency"]
+    public = [f"30 dias: {money} {spend['cost']:.2f}"]
+    public += [f"modelo {m['model']}: {money} {m['cost']:.2f}, {m['apiCalls']} chamadas, tokens: "
+               f"{m['inputTokens']} de entrada, {m['cacheReadTokens']} de cache, {m['outputTokens']} de saída"
+               for m in spend["models"]]
+    public += [f"tarefa {a['activity']}: {money} {a['cost']:.2f}, {a['turns']} turnos" for a in spend["activity"]]
+    return "ok", public, ""
+
+
+def scip_classpath(maven):
+    tool = HOME / "tools" / f"scip-java-{SCIP_JAVA}"
+    lib = tool / "lib"
+    if not lib.exists():
+        tool.mkdir(parents=True, exist_ok=True)
+        (tool / "pom.xml").write_text(POM, encoding="utf-8")
+        r = run([maven, "-B", "-q", "dependency:copy-dependencies", "-DoutputDirectory=parcial"], 900, cwd=tool)
+        if r.returncode:
+            raise Failure("o Maven não conseguiu baixar o scip-java", tail(r))
+        (tool / "parcial").rename(lib)  # só vira `lib` quando a cópia terminou
+    return str(lib / "*")
+
+
+def java_of_maven(maven, cwd):
+    """Versão do Java que o Maven usa e o ambiente em que o scip-java usa esse mesmo Java."""
+    r = run([maven, "-version"], 300, cwd=cwd)
+    found = re.search(r"Java version: ([^,\s]+).*?runtime: ([^\n]+)", r.stdout)
+    if r.returncode or not found:
+        raise Failure("`mvn -version` falhou", tail(r))
+    home = Path(found.group(2).strip())
+    if home.name == "jre":  # no Java 8, o Maven aponta para a pasta jre dentro do JDK
+        home = home.parent
+    # o scip-java chama o `javac` do PATH e ignora o JAVA_HOME
+    return found.group(1), {**os.environ, "JAVA_HOME": str(home),
+                            "PATH": f"{home / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+
+
+NOISE = r"WARNING:|Picked up|^\[ERROR\] (-> )?\[Help 1\]|Re-run Maven|re-run Maven|For more information"
+
+
+def build_errors(r, folder):
+    """As linhas de erro do Maven, sem repetição e sem o caminho da pasta temporária."""
+    text = (r.stdout + r.stderr).replace(f"{folder}{os.sep}", "")
+    lines = [l for l in text.splitlines() if re.search(r"\[ERROR\]|\berror:", l)
+             and l.strip() != "[ERROR]" and not re.search(NOISE, l)]
+    return "\n".join(list(dict.fromkeys(lines))[:30]) or tail(r)
+
+
+def has_code(path):
+    """Falso para arquivo só com comentários, que não gera nada para indexar."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return bool(re.search(r"\b(class|interface|enum|record)\b", re.sub(r"/\*.*?\*/|//[^\n]*", "", text, flags=re.S)))
+
+
+def explain(r, plain, java):
+    """Por que não há índice, comparando com a compilação sem o scip-java."""
+    if plain.returncode == 0:
+        if r.returncode:
+            return "o projeto compila, mas o scip-java falhou"
+        return "a compilação passou, mas o índice não foi gerado; o POM pode desligar o `fork` do compilador"
+    if re.search(r"Non-resolvable|Could not (resolve|collect) dependencies|could not be resolved", plain.stdout):
+        return "o projeto não compila nesta máquina: o Maven não achou uma dependência"
+    return f"o projeto não compila com o Java {java}, mesmo sem o scip-java; confira o `JAVA_HOME`"
+
+
+def check_indice(args):
+    if not args.repo:
+        return "aviso", ["não conferido: faltou `--repo`"], ""
+    if os.name == "nt":
+        raise Failure("o scip-java usa scripts bash; no Windows, rode este comando dentro do WSL")
+    folder = Path(args.repo).expanduser().resolve()
+    top = run(["git", "-C", str(folder), "rev-parse", "--show-toplevel"], 60)
+    if top.returncode:
+        raise Failure("`--repo` precisa estar dentro de um repo git", tail(top))
+    root = Path(top.stdout.strip()).resolve()
+    listed = run(["git", "-C", str(folder), "ls-tree", "-r", "-z", "--name-only", "HEAD"], 60).stdout.split("\0")
+    sources = {f for f in listed if f.endswith(".java")
+               and not f.endswith(("package-info.java", "module-info.java"))}
+    if not sources:
+        raise Failure("não há arquivo Java commitado nessa pasta")
+    if "pom.xml" not in listed:
+        poms = [f for f in listed if f.endswith("/pom.xml")]
+        if poms:
+            raise Failure("não há `pom.xml` nessa pasta, mas há em subpastas; passe uma delas em `--repo`",
+                          "\n".join(poms[:20]))
+        raise Failure("esta versão só indexa projetos Maven, e não há `pom.xml` commitado nessa pasta")
+    public, state = [], "ok"
+    if run(["git", "-C", str(folder), "status", "--porcelain", "."], 60).stdout.strip():
+        public.append("há mudanças não commitadas, que não entraram no índice")
+    if (root / ".gitmodules").exists():
+        public.append("o repo tem submódulos do git, que não entram na compilação")
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp).resolve()
+        clone, index = tmp / "repo", tmp / "index.scip"
+        r = run(["git", "clone", "-q", "--no-hardlinks", str(root), str(clone)], 600)
+        if r.returncode:
+            raise Failure("não consegui clonar o repo para uma pasta temporária", tail(r))
+        project = clone
+        for part in folder.relative_to(root).parts:  # o scip-java 0.14.2 falha com espaço no caminho
+            project = (project / part).rename(project / re.sub(r"\s", "_", part))
+        wrapper = project / "mvnw"
+        maven = str(wrapper) if os.access(wrapper, os.X_OK) else "mvn"  # a mesma escolha do scip-java
+        java, env = java_of_maven(maven, project)
+        if int(java.split(".")[0]) < 17:
+            raise Failure(f"o Maven usa o Java {java}, e o scip-java precisa do 17 ou mais novo")
+        public.insert(0, f"Java usado pelo Maven: {java}")
+        goals = ["-B", "-DskipTests", *args.mvn_arg, "clean", "test-compile"]
+        r = run(["java", "-cp", scip_classpath(maven), "org.scip_code.scip_java.ScipJava", "index",
+                 "--build-tool=maven", "--output", str(index), "--", *goals], 1800, cwd=project, env=env)
+        # o scip-java pode terminar com código 0 sem gerar o índice
+        if r.returncode or not index.exists():
+            plain = run([maven, *goals], 1800, cwd=project, env=env)
+            raise Failure("\n  ".join([explain(r, plain, java), *public]),
+                          build_errors(plain if plain.returncode else r, project))
+        try:
+            indexed = indexed_files(index.read_bytes())
+        except ValueError as e:
+            raise Failure(str(e))
+        missing = sorted(f for f in sources - indexed if has_code(project / f))
+    empty = len(sources - indexed) - len(missing)
+    sources = (sources & indexed) | set(missing)
+    if len(missing) == len(sources):
+        raise Failure("o índice foi gerado, mas não cobre nenhum arquivo Java do projeto")
+    public.append(f"{len(sources) - len(missing)} de {len(sources)} arquivos Java no índice")
+    if empty:
+        public.append(f"{empty} arquivo(s) Java sem código, só com comentários, não entraram na conta")
+    detail = ""
+    if missing:
+        state = "aviso"
+        detail = "fora do índice:\n" + "\n".join(missing[:50])
+    return state, public, detail
+
+
+CHECKS = {"grok": check_grok, "gasto": check_gasto, "indice": check_indice}
+
+
+def check(args):
+    summary, failed = [], False
+    for name, function in CHECKS.items():
+        if name in args.skip:
+            continue
+        print(f"conferindo {name}...", flush=True)
+        try:
+            state, public, detail = function(args)
+        except Failure as e:
+            state, public, detail = "falha", [e.public], e.detail
+        failed |= state == "falha"
+        block = [f"[{state}] {name}"] + [f"  {line}" for line in public]
+        summary += block
+        print("\n".join(block))
+        if detail:
+            print("  --- só nesta máquina ---\n  " + detail.replace("\n", "\n  "))
+    target = HOME / "check" / "resumo.txt"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("\n".join(summary) + "\n", encoding="utf-8")
+    print(f"\nResumo para compartilhar: {target}")
+    return int(failed)
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog="factory")
+    command = parser.add_subparsers(dest="command", required=True).add_parser("check")
+    command.add_argument("--repo", help="pasta de um projeto Maven dentro de um repo git")
+    command.add_argument("--model", action="append", default=[], help="modelo a testar; pode repetir")
+    command.add_argument("--mvn-arg", action="append", default=[], help="argumento extra do Maven, como --mvn-arg=-Pdev")
+    command.add_argument("--skip", action="append", default=[], choices=CHECKS)
+    return check(parser.parse_args(argv))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
