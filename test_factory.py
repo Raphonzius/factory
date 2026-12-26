@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -54,6 +55,7 @@ class Reading(unittest.TestCase):
             factory.indexed_files(data[:-1])
 
 
+@unittest.skipIf(os.name == "nt", "as ferramentas falsas são scripts sh")
 class Command(unittest.TestCase):
     """Roda o comando inteiro com ferramentas falsas no PATH."""
 
@@ -66,6 +68,7 @@ class Command(unittest.TestCase):
         self.home = self.root / "home"
         lib = self.home / "tools" / f"scip-java-{factory.SCIP_JAVA}" / "lib"
         lib.mkdir(parents=True)
+        self.scip_jar(lib)
         self.repo = self.root / "SEGREDO"
         self.repo.mkdir()
         for name in ("pom.xml", "A.java", "B.java"):
@@ -81,6 +84,11 @@ class Command(unittest.TestCase):
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
+
+    def scip_jar(self, lib):
+        with zipfile.ZipFile(lib / f"scip-java-{factory.SCIP_JAVA}.jar", "w") as jar:
+            jar.writestr("scip-plugin.jar", "")
+            jar.writestr("javac-internals.properties", "javac.jvmOptions=\\\n--add-exports=a/b=ALL-UNNAMED,\\\n--add-exports=a/c=ALL-UNNAMED\n")
 
     def tool(self, name, body):
         path = self.bin / name
@@ -170,7 +178,8 @@ class Command(unittest.TestCase):
         self.maven("mkdir -p parcial; touch parcial/a.jar; exit 1")
         self.assertIn("não conseguiu baixar", self.index()[1])
         self.assertFalse((tool / "lib").exists())
-        self.maven("touch parcial/b.jar")
+        self.scip_jar(self.root)
+        self.maven(f'touch parcial/b.jar; cp "{self.root}"/scip-java-*.jar parcial/; exit 0')
         self.assertEqual(self.index()[0], 0)
         self.assertTrue((tool / "lib" / "b.jar").exists())
 
@@ -181,12 +190,41 @@ class Command(unittest.TestCase):
         self.maven("exit 1")
         self.assertIn("submódulos", self.index()[1])
 
-    def test_spend(self):
-        (self.root / "export.json").write_text(json.dumps(EXPORT))
-        self.tool("npx", f'while [ "$1" != -o ]; do shift; done; cp "{self.root}/export.json" "$2"')
-        code, summary = self.check("--skip", "grok", "--skip", "indice")
-        self.assertEqual(code, 0)
-        self.assertIn("30 dias: USD 900.50", summary)
+    def spend(self, sync="exit 0", used="cursor"):
+        (self.root / "used.json").write_text(json.dumps(EXPORT))
+        empty = {**EXPORT, "summary": [{"cost": 0}], "periods": [{"models": [], "activity": []}]}
+        (self.root / "empty.json").write_text(json.dumps(empty))
+        self.tool("npx", f"""case "$*" in *--sync*) touch "{self.root}/synced"; {sync};; *"--provider {used} "*) f=used;; *) f=empty;; esac
+while [ "$1" != -o ]; do shift; done; cp "{self.root}/$f.json" "$2\"""")
+        return self.check("--skip", "grok", "--skip", "indice")[1]
+
+    def test_spend_of_the_app(self):
+        summary = self.spend()
+        self.assertIn("[ok] gasto", summary)
+        self.assertIn("aplicativo, 30 dias: USD 900.50", summary)
+        self.assertNotIn("comando grok", summary)
+
+    def test_spend_of_the_app_without_the_account(self):
+        summary = self.spend(sync="echo SEGREDO; exit 1")
+        self.assertIn("[aviso] gasto", summary)
+        self.assertIn("USD 900.50", summary)
+        self.assertIn("import cursor ARQUIVO.csv", summary)
+        self.assertIn("SEGREDO", self.terminal)
+
+    def test_spend_of_the_command_needs_no_account(self):
+        self.assertIn("[ok] gasto", self.spend(sync="exit 1", used="grok"))
+
+    def test_no_spend(self):
+        self.assertIn("nenhum uso do Grok", self.spend(used="nada"))
+
+    def test_account_is_not_read_when_turned_off(self):
+        with mock.patch.dict(os.environ, {"CODEBURN_CURSOR_SYNC": "0"}):
+            self.assertIn("[aviso] gasto", self.spend())
+        self.assertFalse((self.root / "synced").exists())
+
+    def test_missing_grok_says_how_to_install(self):
+        with mock.patch.object(factory.shutil, "which", lambda n, **k: None):
+            self.assertIn("cli/unified/install", self.check("--skip", "gasto", "--skip", "indice")[1])
 
     def test_index_success_without_file_fails(self):
         self.tool("java", "exit 0")

@@ -10,11 +10,13 @@ import contextlib
 import json
 import os
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import zipfile
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -30,6 +32,14 @@ POM = f"""<project><modelVersion>4.0.0</modelVersion>
 """
 
 
+INSTALL = {"grok": "\n  o aplicativo do Grok Build não traz esse comando; instale com `"
+                   + ("irm https://x.ai/cli/unified/install.ps1 | iex` no PowerShell" if os.name == "nt" else
+                      "curl -fsSL https://x.ai/cli/unified/install.sh | bash`")
+                   + ",\n  abra um terminal novo e entre com `grok login`"}
+# o codeburn 0.9.29 separa o comando `grok` do aplicativo, que se chamava Cursor até novembro de 2026
+READERS = {"grok": "comando grok", "cursor": "aplicativo", "cursor-agent": "comando do Cursor"}
+
+
 class Failure(Exception):
     """public pode ser compartilhado; detail pode ter caminho ou nome de projeto."""
 
@@ -41,7 +51,8 @@ class Failure(Exception):
 def run(cmd, timeout, cwd=None, env=None):
     exe = shutil.which(cmd[0], path=(env or os.environ).get("PATH"))
     if not exe:
-        raise Failure(f"`{Path(cmd[0]).name}` não está instalado ou não está no PATH")
+        name = Path(cmd[0]).name
+        raise Failure(f"`{name}` não está instalado ou não está no PATH" + INSTALL.get(name, ""))
     try:
         # stdin fechado: nenhuma ferramenta pode ficar esperando resposta
         return subprocess.run([exe, *cmd[1:]], cwd=cwd, env=env, timeout=timeout, stdin=subprocess.DEVNULL,
@@ -169,25 +180,41 @@ def check_grok(args):
 
 def check_gasto(args):
     since = (date.today() - timedelta(days=30)).isoformat()
+    codeburn = ["npx", "--yes", CODEBURN]
+    public, detail, exact = [], "", False
+    if os.environ.get("CODEBURN_CURSOR_SYNC") != "0":
+        # o aplicativo quase não guarda tokens no disco; o uso cobrado vem da conta, com o login do próprio aplicativo
+        r = run([*codeburn, "import", "cursor", "--sync"], 600)
+        exact, detail = r.returncode == 0, "" if r.returncode == 0 else "uso da conta:\n" + tail(r)
+    found = {}
     with tempfile.TemporaryDirectory() as tmp:
-        target = Path(tmp) / "gasto.json"
-        r = run(["npx", "--yes", CODEBURN, "export", "-f", "json", "--provider", "grok",
-                 "--from", since, "-o", str(target)], 600)
-        if r.returncode or not target.exists():
-            raise Failure("o codeburn não gerou o relatório (ele pede Node 22.15 ou mais novo)", tail(r))
-        try:
-            spend = read_spend(json.loads(target.read_text(encoding="utf-8")))
-        except (ValueError, KeyError, IndexError) as e:
-            raise Failure("o formato do relatório do codeburn mudou", repr(e))
-    if not spend["models"]:
-        return "aviso", ["nenhum uso do Grok encontrado em 30 dias"], ""
-    money = spend["currency"]
-    public = [f"30 dias: {money} {spend['cost']:.2f}"]
-    public += [f"modelo {m['model']}: {money} {m['cost']:.2f}, {m['apiCalls']} chamadas, tokens: "
-               f"{m['inputTokens']} de entrada, {m['cacheReadTokens']} de cache, {m['outputTokens']} de saída"
-               for m in spend["models"]]
-    public += [f"tarefa {a['activity']}: {money} {a['cost']:.2f}, {a['turns']} turnos" for a in spend["activity"]]
-    return "ok", public, ""
+        for reader in READERS:
+            target = Path(tmp) / f"{reader}.json"
+            r = run([*codeburn, "export", "-f", "json", "--provider", reader, "--from", since, "-o", str(target)], 600)
+            if r.returncode or not target.exists():
+                raise Failure("o codeburn não gerou o relatório (ele pede Node 22.15 ou mais novo)", tail(r))
+            try:
+                spend = read_spend(json.loads(target.read_text(encoding="utf-8")))
+            except (ValueError, KeyError, IndexError) as e:
+                raise Failure("o formato do relatório do codeburn mudou", repr(e))
+            if spend["models"]:
+                found[reader] = spend
+    for reader, spend in found.items():
+        money = spend["currency"]
+        public.append(f"{READERS[reader]}, 30 dias: {money} {spend['cost']:.2f}")
+        public += [f"  modelo {m['model']}: {money} {m['cost']:.2f}, {m['apiCalls']} chamadas, tokens: "
+                   f"{m['inputTokens']} de entrada, {m['cacheReadTokens']} de cache, {m['outputTokens']} de saída"
+                   for m in spend["models"]]
+        public += [f"  tarefa {a['activity']}: {money} {a['cost']:.2f}, {a['turns']} turnos" for a in spend["activity"]]
+    if not found:
+        public.append("nenhum uso do Grok encontrado em 30 dias")
+    if exact and found or set(found) == {"grok"}:
+        return "ok", public, detail
+    if not exact:
+        public.append("o uso cobrado do aplicativo não foi lido da conta; sem um CSV importado, o valor dele é estimado ou falta")
+        public.append(f"para importar, exporte o CSV em cursor.com/dashboard/usage, rode `npx {CODEBURN} import cursor ARQUIVO.csv`")
+        public.append("e repita esta checagem")
+    return "aviso", public, detail
 
 
 def scip_classpath(maven):
@@ -200,7 +227,7 @@ def scip_classpath(maven):
         if r.returncode:
             raise Failure("o Maven não conseguiu baixar o scip-java", tail(r))
         (tool / "parcial").rename(lib)  # só vira `lib` quando a cópia terminou
-    return str(lib / "*")
+    return lib
 
 
 def java_of_maven(maven, cwd):
@@ -245,11 +272,52 @@ def explain(r, plain, java):
     return f"o projeto não compila com o Java {java}, mesmo sem o scip-java; confira o `JAVA_HOME`"
 
 
+def scip_env(lib, tmp, project, env):
+    """Extrai o plugin do scip-java e cria o comando que entra no lugar do javac. Devolve (comando, ambiente)."""
+    with zipfile.ZipFile(lib / f"scip-java-{SCIP_JAVA}.jar") as jar:
+        jar.extract("scip-plugin.jar", tmp)
+        jvm = re.findall(r"--add-exports=[^,\s\\]+", jar.read("javac-internals.properties").decode())
+    script = Path(__file__).resolve().with_name("javac.py")
+    if os.name == "nt":
+        command, text = tmp / "javac.cmd", f'@"{sys.executable}" "{script}" %*\r\n'
+    else:
+        command, text = tmp / "javac", f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))} "$@"\n'
+    command.write_bytes(text.encode())
+    command.chmod(0o755)
+    # com barra normal, porque no arquivo de opções do javac a barra invertida é escape
+    return command, {**env, "FACTORY_SCIP_TMP": str(tmp), "FACTORY_SCIP_PLUGIN": (tmp / "scip-plugin.jar").as_posix(),
+                     "FACTORY_SCIP_SOURCE": project.as_posix(), "FACTORY_SCIP_TARGET": (tmp / "scip").as_posix(),
+                     "FACTORY_SCIP_JVM": " ".join(jvm)}
+
+
+def long_path(path):
+    """No Windows, o prefixo permite caminhos com mais de 260 letras."""
+    return Path(f"\\\\?\\{path}") if os.name == "nt" else path
+
+
+@contextlib.contextmanager
+def temporary():
+    """Pasta temporária que some mesmo com os arquivos só de leitura do git e os caminhos longos do Windows."""
+    tmp = Path(tempfile.mkdtemp()).resolve()
+    if re.search(r"\s", str(tmp)):  # o plugin do scip-java separa as opções por espaço
+        tmp.rmdir()
+        raise Failure(f"a pasta temporária tem espaço no caminho; aponte {'TEMP' if os.name == 'nt' else 'TMPDIR'} para outra")
+    try:
+        yield tmp
+    finally:
+        if os.name == "nt":
+            for folder, _, files in os.walk(long_path(tmp)):
+                for file in files:
+                    os.chmod(os.path.join(folder, file), 0o600)
+        try:
+            shutil.rmtree(long_path(tmp))
+        except OSError as e:
+            print(f"não consegui apagar a cópia temporária em {tmp}: {e}")
+
+
 @contextlib.contextmanager
 def indexed(path, mvn_arg, public):
     """Compila um clone temporário e entrega (pasta do projeto, fontes commitadas, conteúdo do índice)."""
-    if os.name == "nt":
-        raise Failure("o scip-java usa scripts bash; no Windows, rode este comando dentro do WSL")
     folder = Path(path).expanduser().resolve()
     top = run(["git", "-C", str(folder), "rev-parse", "--show-toplevel"], 60)
     if top.returncode:
@@ -270,30 +338,33 @@ def indexed(path, mvn_arg, public):
         public.append("há mudanças não commitadas, que não entraram no índice")
     if (root / ".gitmodules").exists():
         public.append("o repo tem submódulos do git, que não entram na compilação")
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp = Path(tmp).resolve()
+    with temporary() as tmp:
         clone, index = tmp / "repo", tmp / "index.scip"
-        r = run(["git", "clone", "-q", "--no-hardlinks", str(root), str(clone)], 600)
+        r = run(["git", "clone", "-q", "--no-hardlinks", "-c", "core.longpaths=true", str(root), str(clone)], 600)
         if r.returncode:
             raise Failure("não consegui clonar o repo para uma pasta temporária", tail(r))
         project = clone
         for part in folder.relative_to(root).parts:  # o scip-java 0.14.2 falha com espaço no caminho
             project = (project / part).rename(project / re.sub(r"\s", "_", part))
-        wrapper = project / "mvnw"
-        maven = str(wrapper) if os.access(wrapper, os.X_OK) else "mvn"  # a mesma escolha do scip-java
+        wrapper = project / ("mvnw.cmd" if os.name == "nt" else "mvnw")
+        maven = str(wrapper) if os.access(wrapper, os.X_OK) else "mvn"
         java, env = java_of_maven(maven, project)
         if int(java.split(".")[0]) < 17:
             raise Failure(f"o Maven usa o Java {java}, e o scip-java precisa do 17 ou mais novo")
         public.insert(0, f"Java usado pelo Maven: {java}")
         goals = ["-B", "-DskipTests", *mvn_arg, "clean", "test-compile"]
-        r = run(["java", "-cp", scip_classpath(maven), "org.scip_code.scip_java.ScipJava", "index",
-                 "--build-tool=maven", "--output", str(index), "--", *goals], 1800, cwd=project, env=env)
-        # o scip-java pode terminar com código 0 sem gerar o índice
+        lib = scip_classpath(maven)
+        command, scip = scip_env(lib, tmp, project, env)
+        r = run([maven, "-Dmaven.compiler.useIncrementalCompilation=false", "-Dmaven.compiler.compilerId=javac",
+                 f"-Dmaven.compiler.executable={command}", "-Dmaven.compiler.fork=true", *goals], 1800, cwd=project, env=scip)
+        if r.returncode == 0:
+            r = run(["java", "-cp", str(lib / "*"), "org.scip_code.scip_java.ScipJava", "aggregate",
+                     "--output", str(index), "--targetroot", str(tmp / "scip")], 900, cwd=project, env=env)
         if r.returncode or not index.exists():
             plain = run([maven, *goals], 1800, cwd=project, env=env)
             raise Failure("\n  ".join([explain(r, plain, java), *public]),
                           build_errors(plain if plain.returncode else r, project))
-        yield project, sources, index.read_bytes()
+        yield long_path(project), sources, index.read_bytes()
 
 
 def coverage(project, sources, data, public):
@@ -430,4 +501,5 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="replace")  # o console do Windows não tem todos os caracteres
     sys.exit(main(sys.argv[1:]))
