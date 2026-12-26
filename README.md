@@ -3,3 +3,38 @@
 Analisa e refatora código Java legado com o Grok Build, com prova de que o comportamento não mudou e com limite de gasto por execução.
 
 Em construção. Por enquanto existe a etapa 0, que confere se a máquina tem o que a factory precisa.
+
+## Etapa 0: conferir a máquina
+
+Precisa de Python 3.10, git, Maven, JDK 17 ou mais novo, Node 22.15 ou mais novo e do comando `grok` já com login. No Windows, rode dentro do WSL, porque o indexador usa scripts bash.
+
+```bash
+python3 factory.py check --repo ~/caminho/do/repo
+```
+
+| Checagem | O que faz | Passa quando |
+|---|---|---|
+| `grok` | Lista os modelos e faz uma chamada curta e paga, em uma pasta vazia | A saída traz o custo e o uso de tokens |
+| `gasto` | Soma os últimos 30 dias por modelo e por tipo de tarefa, com o [codeburn](https://github.com/getagentseal/codeburn) | O relatório é gerado |
+| `indice` | Compila um clone temporário do repo e gera o índice com o [scip-java](https://github.com/scip-code/scip-java) | O índice cobre os arquivos Java |
+
+Um `aviso` não reprova a etapa, mas pede atenção. Por exemplo, o Grok pode omitir o custo quando o login é por conta, e não por chave de API.
+
+Opções úteis:
+
+- `--model NOME` testa um modelo específico. Pode repetir.
+- `--mvn-arg=-Pperfil` passa um argumento ao Maven. Pode repetir.
+- `--skip gasto` pula uma checagem.
+
+### O que sai da máquina
+
+- O seu repo não é alterado, e nenhum código vai para o Grok.
+- O script baixa o codeburn do npm e o scip-java do repositório Maven configurado. A compilação baixa as dependências do projeto.
+- O codeburn busca preços de modelos na internet. Se você usa o aplicativo do Grok Build, ele também baixa o seu próprio uso com o login do aplicativo. Para impedir isso, defina `CODEBURN_CURSOR_SYNC=0`.
+- O arquivo `~/.factory/check/resumo.txt` traz versões, modelos, valores e contagens. Ele não traz caminhos, nomes de projeto nem código. Os erros completos aparecem só no terminal.
+
+## Testes
+
+```bash
+python3 -m unittest
+```
