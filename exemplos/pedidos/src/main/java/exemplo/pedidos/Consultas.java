@@ -33,4 +33,20 @@ public class Consultas {
     public boolean credito(String id) {
         return credito.consultar(Pedido.newBuilder().setCliente(id).build()).getAprovado();
     }
+
+    public void remessaComVerbo() {
+        rest.method(HttpMethod.POST).uri("/api/cobrancas/remessa").retrieve().toBodilessEntity();
+    }
+
+    public void lerRemessa() {
+        rest.get().uri("/api/cobrancas/remessa").retrieve().toBodilessEntity();
+    }
+
+    public void apagarRemessa() {
+        rest.method(HttpMethod.DELETE).uri("/api/cobrancas/remessa").retrieve().toBodilessEntity();
+    }
+
+    public void verboDinamico(HttpMethod verbo) {
+        rest.method(verbo).uri("/api/cobrancas/remessa").retrieve().toBodilessEntity();
+    }
 }

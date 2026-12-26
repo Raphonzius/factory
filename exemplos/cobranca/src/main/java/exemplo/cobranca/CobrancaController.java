@@ -29,4 +29,12 @@ public class CobrancaController implements CobrancaApi {
     public String criar(String corpo) {
         return corpo;
     }
+
+    @Override
+    public void remessa() {
+    }
+
+    @Override
+    public void lote() {
+    }
 }

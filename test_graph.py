@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import factory
@@ -25,12 +26,28 @@ class Text(unittest.TestCase):
     def test_arguments(self):
         self.assertEqual(self.args('send("a, (b)", f(1, 2), \'"\')'), ['"a, (b)"', "f(1, 2)", "'\"'"])
         self.assertEqual(self.args('send(\n  A, // x, y\n  B)'), ["A", "B"])
+        self.assertEqual(self.args('send(A /* x, y */, "/*")'), ["A", '"/*"'])
         self.assertEqual(self.args("PostMapping\nvoid criar(String corpo);"), [])
+
+    def test_each_character_keeps_its_place(self):
+        lines = ["Listener(topics = {", "  A, // x", '  "p" +', "    B })"]
+        (arg,) = graph.arguments(lines, 0, 0)
+        for item, name in zip(graph.elements(graph.named([arg], "topics")), "AB"):
+            line, col = item.at[item.text.index(name)]
+            self.assertEqual(lines[line][col], name)
+
+    def test_split_of_a_property_gives_each_topic(self):
+        project = SimpleNamespace(uses=[], text={}, properties={"": {"t": "a,b,,"}})
+        topics = lambda code: graph.Reader([]).values(project, "src/A.java", graph.arguments([f"L({code})"], 0, 0)[0])
+        self.assertEqual(topics("\"#{'${t}'.split(',')}\""), ["a", "b"])
+        self.assertEqual(topics("{\"#{'${x:c;d}'.split(';')}\", \"e\"}"), ["c", "d", "e"])
+        for unknown in ("'${t}'.split('b')", "'${x}'.split(',')"):
+            self.assertEqual(topics(f'"#{{{unknown}}}"'), [None])
 
     def test_fill(self):
         values = {"a": "x", "b": "${a}-y", "laço": "${laço}"}
         self.assertEqual(graph.fill("${b}.${c:z}", values), "x-y.z")
-        self.assertEqual(graph.fill("#{'${a}'.split(',')}", values), "x")
+        self.assertEqual(graph.fill("#{'${a}'}", values), "x")
         for unknown in ("${c}", "${laço}", "#{bean.topico}"):
             self.assertIsNone(graph.fill(unknown, values))
 
@@ -108,13 +125,22 @@ class Examples(unittest.TestCase):
             ("REST", "POST /api/cobrancas/{}", "CobrancaClient#cobrar", "CobrancaApi#cobrar"),
             ("REST", "GET /api/cobrancas/{}/status", "Consultas#status", "CobrancaApi#status"),
             ("REST", "DELETE /api/cobrancas/{}", "Consultas#estornar", "CobrancaApi#estornar"),
+            ("Kafka", "pedido-faturado", "Publicador#faturado", "Consumidor#variasLinhas"),
+            ("Kafka", "pedido-enviado", "Publicador#enviado", "Consumidor#variasLinhas"),
+            ("Kafka", "pedido-entregue", "Publicador#entregue", "Consumidor#separados"),
+            ("REST", "POST /api/cobrancas/remessa", "Consultas#remessaComVerbo", "CobrancaApi#remessa"),
+            ("REST", "GET /api/cobrancas/remessa", "Consultas#lerRemessa", "CobrancaApi#remessa"),
+            ("REST", "DELETE /api/cobrancas/remessa", "Consultas#apagarRemessa", "CobrancaApi#estornar"),
+            ("REST", "POST /api/cobrancas/lote", "LoteClient#enviar", "CobrancaApi#lote"),
+            ("REST", "POST /api/cobrancas/lote", "LoteClient#reenviar", "CobrancaApi#lote"),
             ("gRPC", "exemplo.credito.Credito/consultar", "Consultas#credito", "CreditoService#consultar")})
 
     def test_unknown_names_are_listed(self):
         found = {graph.readable(m) for (m,) in self.db.execute(
             "select metodo from aviso join ponto on ponto=id where motivo='não resolvido'")}
         self.assertEqual(found, {"Publicador#escondido", "Publicador#emTempoDeExecucao", "Publicador#mesmoNomeDoCampo",
-                                 "Publicador#trocado", "Consumidor#auditoria"})
+                                 "Publicador#trocado", "Consumidor#auditoria",
+                                 "Consumidor#separadorEstranho", "Consultas#verboDinamico", "LoteClient#semVerbo"})
 
     def impact(self, name):
         (symbol,) = [s for s in graph.find(self.db, name) if s.endswith(").")]  # há campo com o mesmo nome
