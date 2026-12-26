@@ -90,6 +90,46 @@ class Links(unittest.TestCase):
         self.assertEqual(graph.links([a, point("b", "Kafka", "in", None)])[0], [])
 
 
+class Save(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name, "grafo.db")
+
+    def project(self, name, implements=()):
+        return SimpleNamespace(name=name, uses=[graph.Use("A.java", 0, 0, f"p {name}#", True, None)], text={"A.java": []},
+                               properties={}, at={}, implements=implements)
+
+    def names(self):
+        with contextlib.closing(sqlite3.connect(self.path)) as db:
+            return [n for (n,) in db.execute("select repo from uso")]
+
+    def test_two_builds_at_once_do_not_mix(self):
+        class Slow(list):  # outro comando termina enquanto este ainda grava
+            def __iter__(inner):
+                if inner:
+                    inner.clear()
+                    graph.save(self.path, [self.project("b")])
+                    self.assertEqual(self.names(), ["b"])
+                return iter(())
+        slow = Slow()
+        project = self.project("a")
+        with mock.patch.object(graph, "endpoints", lambda projects: []):
+            project.implements = slow
+            slow.append(1)
+            graph.save(self.path, [project])
+        self.assertEqual(self.names(), ["a"])
+        self.assertEqual([p.name for p in self.path.parent.iterdir()], ["grafo.db"])
+
+    def test_failure_keeps_the_previous_graph(self):
+        graph.save(self.path, [self.project("a")])
+        broken = self.project("b", implements=[("só um valor",)])
+        with mock.patch.object(graph, "endpoints", lambda projects: []), self.assertRaises(sqlite3.Error):
+            graph.save(self.path, [broken])
+        self.assertEqual(self.names(), ["a"])
+        self.assertEqual([p.name for p in self.path.parent.iterdir()], ["grafo.db"])
+
+
 @unittest.skipUnless(os.environ.get("FACTORY_E2E"), "FACTORY_E2E=1 compila exemplos/ de verdade (Maven e internet)")
 class Examples(unittest.TestCase):
     """Os dois projetos de exemplos/, compilados e indexados com o scip-java."""
@@ -133,7 +173,7 @@ class Examples(unittest.TestCase):
             ("REST", "DELETE /api/cobrancas/remessa", "Consultas#apagarRemessa", "CobrancaApi#estornar"),
             ("REST", "POST /api/cobrancas/lote", "LoteClient#enviar", "CobrancaApi#lote"),
             ("REST", "POST /api/cobrancas/lote", "LoteClient#reenviar", "CobrancaApi#lote"),
-            ("gRPC", "exemplo.credito.Credito/consultar", "Consultas#credito", "CreditoService#consultar")})
+            ("gRPC", "credito.v1.Credito/consultar", "Consultas#credito", "CreditoService#consultar")})
 
     def test_unknown_names_are_listed(self):
         found = {graph.readable(m) for (m,) in self.db.execute(

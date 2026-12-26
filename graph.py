@@ -4,8 +4,11 @@ O índice SCIP diz com precisão onde cada classe da biblioteca é usada. O nome
 estão no índice, então são lidos do código-fonte no ponto exato que ele indica.
 Nome que só existe no ambiente vira `key` nula, e nenhuma ligação é adivinhada.
 """
+import contextlib
+import os
 import re
 import sqlite3
+import tempfile
 from collections import defaultdict, namedtuple
 
 Use = namedtuple("Use", "file line col symbol is_def owner")  # linha e coluna começam em 0
@@ -338,6 +341,14 @@ class Reader:
         return fill(found[1], project.properties[module(file)]) if found else None
 
 
+def grpc_service(reader, package, java):
+    """Nome do serviço na rede, que pode ser diferente do pacote Java. Vem da constante SERVICE_NAME do código gerado."""
+    found = reader.defs.get(f"{package} {java}Grpc#SERVICE_NAME.")
+    name = found and reader.name(found[0], *found[1][:3], "SERVICE_NAME", 0)
+    # sem o código gerado nestes repos, só a mesma classe da mesma biblioteca é com certeza o mesmo serviço
+    return name or f"{package} {java.replace('/', '.')}"
+
+
 def named(args, *names):
     """Argumento de anotação pelo nome. O argumento sem nome é o `value`."""
     for arg in args:
@@ -434,12 +445,12 @@ def endpoints(projects):
                 topic = None if "sendDefault" in name else reader.value(project, use.file, args[0])
                 add("Kafka", "out", topic, use, args[0].text if args else "tópico padrão")
             elif stub and stub[2] not in ("build", "withDeadlineAfter") and not use.file.endswith("Grpc.java"):
-                add("gRPC", "out", f"{stub[1].replace('/', '.')}/{stub[2]}", use, stub[2])
+                add("gRPC", "out", f"{grpc_service(reader, use.symbol.split(' ')[0], stub[1])}/{stub[2]}", use, stub[2])
         defined = {u.symbol: u for u in project.uses if u.is_def}
         for symbol, parent in project.implements:
             service, use = SERVICE.match(bare(parent)), defined.get(symbol)
             if service and use and not use.file.endswith("Grpc.java"):
-                add("gRPC", "in", f"{service[1].replace('/', '.')}/{service[2]}", use._replace(owner=symbol), service[2])
+                add("gRPC", "in", f"{grpc_service(reader, parent.split(' ')[0], service[1])}/{service[2]}", use._replace(owner=symbol), service[2])
     return sorted(set(found), key=lambda e: (e.kind, e.key or "", e.side, e.repo, e.file, e.line))
 
 
@@ -495,23 +506,26 @@ def save(path, projects):
     joined, notes = links(points)
     number = {p: i for i, p in enumerate(points)}
     path.parent.mkdir(parents=True, exist_ok=True)
-    fresh = path.with_suffix(".novo")
-    fresh.unlink(missing_ok=True)
-    db = sqlite3.connect(fresh)
-    db.executescript(SCHEMA)
-    for p in projects:
-        db.executemany("insert into uso values(?,?,?,?,?,?)",
-                       ((p.name, u.file, u.line + 1, u.symbol, u.is_def, u.owner) for u in p.uses))
-        db.executemany("insert into implementa values(?,?)", p.implements)
-    db.executemany("insert into ponto values(?,?,?,?,?,?,?,?,?)",
-                   ((number[p], p.repo, p.kind, p.side, p.key, p.owner, p.file, p.line, p.raw) for p in points))
-    db.executemany("insert into ligacao values(?,?)", ((number[a], number[b]) for a, b in joined))
-    db.executemany("insert into aviso values(?,?)", ((why, number[p]) for why, p in notes))
-    db.executescript("create index uso_simbolo on uso(simbolo); create index implementa_simbolo on implementa(simbolo);"
-                     "create index ponto_metodo on ponto(metodo);")
-    db.commit()
-    db.close()
-    fresh.replace(path)  # o grafo antigo só some quando o novo está inteiro
+    handle, fresh = tempfile.mkstemp(dir=path.parent, suffix=".novo")  # um por comando, para dois não se misturarem
+    os.close(handle)
+    try:
+        with contextlib.closing(sqlite3.connect(fresh)) as db:
+            db.executescript(SCHEMA)
+            for p in projects:
+                db.executemany("insert into uso values(?,?,?,?,?,?)",
+                               ((p.name, u.file, u.line + 1, u.symbol, u.is_def, u.owner) for u in p.uses))
+                db.executemany("insert into implementa values(?,?)", p.implements)
+            db.executemany("insert into ponto values(?,?,?,?,?,?,?,?,?)",
+                           ((number[p], p.repo, p.kind, p.side, p.key, p.owner, p.file, p.line, p.raw) for p in points))
+            db.executemany("insert into ligacao values(?,?)", ((number[a], number[b]) for a, b in joined))
+            db.executemany("insert into aviso values(?,?)", ((why, number[p]) for why, p in notes))
+            db.executescript("create index uso_simbolo on uso(simbolo); create index implementa_simbolo on implementa(simbolo);"
+                             "create index ponto_metodo on ponto(metodo);")
+            db.commit()
+        os.replace(fresh, path)  # o grafo antigo só some quando o novo está inteiro
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(fresh)
     return points, joined, notes
 
 

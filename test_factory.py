@@ -270,6 +270,26 @@ class Command(unittest.TestCase):
         self.java(scip("Outro.java"))
         self.assertEqual(self.index()[0], 1)
 
+    def grafo(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = factory.main(["grafo", str(self.repo)])
+        return code, out.getvalue()
+
+    def test_graph_warns_about_files_outside_the_index(self):
+        self.java(scip("A.java"))
+        code, out = self.grafo()
+        self.assertEqual(code, 0)
+        self.assertIn("1 de 2 arquivos", out)
+        self.assertIn("B.java", out)
+
+    def test_graph_refuses_an_index_of_other_files(self):
+        self.java(scip("Outro.java"))
+        code, out = self.grafo()
+        self.assertEqual(code, 1)
+        self.assertIn("não cobre nenhum", out)
+        self.assertFalse((factory.HOME / "grafo.db").exists())
+
     def test_repo_is_untouched_and_pending_changes_are_reported(self):
         self.java(scip("A.java", "B.java"))
         (self.repo / "A.java").write_text("mudança local")

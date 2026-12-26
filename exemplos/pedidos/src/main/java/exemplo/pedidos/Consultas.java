@@ -2,6 +2,8 @@ package exemplo.pedidos;
 
 import exemplo.credito.CreditoGrpc;
 import exemplo.credito.Pedido;
+import exemplo.estoque.EstoqueGrpc;
+import exemplo.estoque.Item;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpMethod;
 import org.springframework.web.client.RestClient;
@@ -48,5 +50,9 @@ public class Consultas {
 
     public void verboDinamico(HttpMethod verbo) {
         rest.method(verbo).uri("/api/cobrancas/remessa").retrieve().toBodilessEntity();
+    }
+
+    public void baixarEstoque(EstoqueGrpc.EstoqueBlockingStub estoque) {
+        estoque.baixar(Item.getDefaultInstance());
     }
 }

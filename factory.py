@@ -296,18 +296,13 @@ def indexed(path, mvn_arg, public):
         yield project, sources, index.read_bytes()
 
 
-def check_indice(args):
-    if not args.repo:
-        return "aviso", ["não conferido: faltou `--repo`"], ""
-    public = []
-    with indexed(args.repo, args.mvn_arg, public) as (project, sources, data):
-        try:
-            covered = indexed_files(data)
-        except ValueError as e:
-            raise Failure(str(e))
-        if not sources:
-            raise Failure("não há arquivo Java commitado nessa pasta")
-        missing = sorted(f for f in sources - covered if has_code(project / f))
+def coverage(project, sources, data, public):
+    """Anota quantas fontes o índice cobre e devolve as que ficaram de fora."""
+    try:
+        covered = indexed_files(data)
+    except ValueError as e:
+        raise Failure(str(e))
+    missing = sorted(f for f in sources - covered if has_code(project / f))
     empty = len(sources - covered) - len(missing)
     sources = (sources & covered) | set(missing)
     if len(missing) == len(sources):
@@ -315,6 +310,17 @@ def check_indice(args):
     public.append(f"{len(sources) - len(missing)} de {len(sources)} arquivos Java no índice")
     if empty:
         public.append(f"{empty} arquivo(s) Java sem código, só com comentários, não entraram na conta")
+    return missing
+
+
+def check_indice(args):
+    if not args.repo:
+        return "aviso", ["não conferido: faltou `--repo`"], ""
+    public = []
+    with indexed(args.repo, args.mvn_arg, public) as (project, sources, data):
+        if not sources:
+            raise Failure("não há arquivo Java commitado nessa pasta")
+        missing = coverage(project, sources, data, public)
     if missing:
         return "aviso", public, "fora do índice:\n" + "\n".join(missing[:50])
     return "ok", public, ""
@@ -357,13 +363,17 @@ def build_graph(args):
         print(f"indexando {name}...", flush=True)
         public = []
         try:
-            with indexed(path, args.mvn_arg, public) as (project, _, data):
+            with indexed(path, args.mvn_arg, public) as (project, sources, data):
+                missing = coverage(project, sources, data, public) if sources else []  # só com .proto
                 projects.append(graph.Project(name, data, project, fields))
         except (Failure, ValueError) as e:  # grafo sem um dos repos daria uma resposta errada
             print(f"{name}: {e}\n{getattr(e, 'detail', '')}\nO grafo não foi alterado.")
             return 1
         for line in public:
             print(f"  {line}")
+        if missing:
+            print("  AVISO: o grafo não vê o que está nestes arquivos, que ficaram fora do índice:")
+            print("\n".join(f"    {f}" for f in missing))
     points, joined, notes = graph.save(HOME / "grafo.db", projects)
     show = lambda p: f"{p.repo} {p.file}:{p.line}"
     print(f"\n{len(points)} pontos de entrada e saída, {len(joined)} ligações")

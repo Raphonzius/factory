@@ -1,0 +1,7 @@
+syntax = "proto3";
+// o mesmo nome em Java nos dois projetos, mas serviços diferentes na rede
+package estoque.v1;
+option java_package = "exemplo.estoque";
+option java_multiple_files = true;
+service Estoque { rpc Baixar(Item) returns (Item); }
+message Item { string id = 1; }

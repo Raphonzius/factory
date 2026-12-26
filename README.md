@@ -52,7 +52,7 @@ python3 factory.py grafo ~/repos/pedidos ~/repos/cobranca
 python3 factory.py impacto Calculo#total
 ```
 
-O primeiro comando compila cada projeto em um clone temporário e grava `~/.factory/grafo.db`, em SQLite. Passe sempre todos os repos, porque o grafo é refeito do zero. Se um deles falhar, o grafo anterior fica como estava. Se um repo usa a biblioteca de outro, instale a biblioteca antes com `mvn install`.
+O primeiro comando compila cada projeto em um clone temporário e grava `~/.factory/grafo.db`, em SQLite. Passe sempre todos os repos, porque o grafo é refeito do zero. Se um deles falhar, o grafo anterior fica como estava. Se um repo usa a biblioteca de outro, instale a biblioteca antes com `mvn install`. Se os contratos gRPC ficam em um repo próprio, passe esse repo também, porque é dele que sai o nome do serviço.
 
 O segundo comando mostra quem é afetado por uma mudança, inclusive em outro repo:
 
@@ -67,7 +67,7 @@ CobrancaController#cobrar  cobranca .../CobrancaController.java:11  (usa)
 |---|---|---|---|
 | Kafka | `KafkaTemplate`, `ProducerRecord` | `@KafkaListener` | O nome do tópico é igual |
 | REST | Feign, `@HttpExchange`, `RestClient`, `WebClient`, `RestTemplate` | Anotações do Spring MVC | O verbo e o caminho batem, em repos diferentes |
-| gRPC | Os stubs gerados | As classes que estendem o `ImplBase` | O serviço e o método são os mesmos |
+| gRPC | Os stubs gerados | As classes que estendem o `ImplBase` | O serviço do contrato (`package` e `service` do `.proto`) e o método são os mesmos |
 
 O nome do tópico e da rota pode estar em um texto, em uma constante ou no `application.yml` e `application.properties`. Nomes que só existem no ambiente aparecem em `não resolvido`, e nunca são adivinhados. O comando também lista o que ficou sem destino ou sem origem nesses repos.
 
