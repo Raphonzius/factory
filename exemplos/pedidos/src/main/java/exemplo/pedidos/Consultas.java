@@ -2,6 +2,8 @@ package exemplo.pedidos;
 
 import exemplo.credito.CreditoGrpc;
 import exemplo.credito.Pedido;
+import exemplo.estoque.EstoqueGrpc;
+import exemplo.estoque.Item;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpMethod;
 import org.springframework.web.client.RestClient;
@@ -32,5 +34,25 @@ public class Consultas {
 
     public boolean credito(String id) {
         return credito.consultar(Pedido.newBuilder().setCliente(id).build()).getAprovado();
+    }
+
+    public void remessaComVerbo() {
+        rest.method(HttpMethod.POST).uri("/api/cobrancas/remessa").retrieve().toBodilessEntity();
+    }
+
+    public void lerRemessa() {
+        rest.get().uri("/api/cobrancas/remessa").retrieve().toBodilessEntity();
+    }
+
+    public void apagarRemessa() {
+        rest.method(HttpMethod.DELETE).uri("/api/cobrancas/remessa").retrieve().toBodilessEntity();
+    }
+
+    public void verboDinamico(HttpMethod verbo) {
+        rest.method(verbo).uri("/api/cobrancas/remessa").retrieve().toBodilessEntity();
+    }
+
+    public void baixarEstoque(EstoqueGrpc.EstoqueBlockingStub estoque) {
+        estoque.baixar(Item.getDefaultInstance());
     }
 }

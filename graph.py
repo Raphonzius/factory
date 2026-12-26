@@ -4,8 +4,11 @@ O índice SCIP diz com precisão onde cada classe da biblioteca é usada. O nome
 estão no índice, então são lidos do código-fonte no ponto exato que ele indica.
 Nome que só existe no ambiente vira `key` nula, e nenhuma ligação é adivinhada.
 """
+import contextlib
+import os
 import re
 import sqlite3
+import tempfile
 from collections import defaultdict, namedtuple
 
 Use = namedtuple("Use", "file line col symbol is_def owner")  # linha e coluna começam em 0
@@ -19,6 +22,7 @@ FEIGN = "org/springframework/cloud/openfeign/FeignClient#"
 URI = re.compile(WEB + r"(?:client/RestClient|reactive/function/client/WebClient)#UriSpec#uri\(")
 VERB = re.compile(WEB + r"(?:client/RestClient|reactive/function/client/WebClient)#(get|post|put|delete|patch|method)\(")
 REST_TEMPLATE = re.compile(WEB + r"client/RestTemplate#(get|post|put|delete|patch|exchange)\w*\(")
+VERB_CONSTANT = re.compile(r".*/(?:RequestMethod|HttpMethod)#([A-Z]+)\.")
 LISTENER = "org/springframework/kafka/annotation/KafkaListener#"
 SEND = re.compile(r"org/springframework/kafka/core/(?:reactive/Reactive)?Kafka(?:Template|Operations|ProducerTemplate)#send(Default)?\(")
 RECORD = re.compile(r"org/apache/kafka/clients/producer/ProducerRecord#`<init>`\(")
@@ -149,7 +153,7 @@ def read_yaml(text):
 
 def fill(text, properties, depth=0):
     """Troca ${chave:padrão}. Devolve None quando falta valor ou há expressão SpEL."""
-    simple = re.fullmatch(r"#\{\s*'(\$\{[^}]*\})'(?:\.split\([^)]*\))?\s*\}", text)
+    simple = re.fullmatch(r"#\{\s*'(\$\{[^}]*\})'\s*\}", text)
     text = simple[1] if simple else text
     if "#{" in text or depth > 9:
         return None
@@ -166,7 +170,48 @@ def fill(text, properties, depth=0):
 
 # --- leitura do código no ponto que o índice indica ---
 
-Arg = namedtuple("Arg", "text line col")
+class Arg:
+    """Trecho de código e a posição (linha, coluna) de cada caractere, para achar no índice um nome em qualquer linha."""
+
+    def __init__(self, text, at):
+        self.text, self.at = text, at
+
+    def part(self, begin, end=None):
+        text = self.text[begin:end]
+        begin += len(text) - len(text.lstrip())
+        text = text.strip()
+        return Arg(text, self.at[begin:begin + len(text)])
+
+
+def code(lines, line, col):
+    """(caractere, posição, está entre aspas) a partir de um ponto, sem os comentários."""
+    quote, comment = None, False
+    while line < len(lines):
+        row = lines[line]
+        while col < len(row):
+            c = row[col]
+            if comment:
+                if row.startswith("*/", col):
+                    comment = False
+                    col += 1
+            elif quote:
+                yield c, (line, col), True
+                if c == "\\" and col + 1 < len(row):
+                    col += 1
+                    yield row[col], (line, col), True
+                elif c == quote:
+                    quote = None
+            elif row.startswith("//", col):
+                break
+            elif row.startswith("/*", col):
+                comment = True
+                col += 1
+            else:
+                quote = c if c in "\"'" else None
+                yield c, (line, col), bool(quote)
+            col += 1
+        yield " ", (line, len(row)), bool(quote)
+        line, col = line + 1, 0
 
 
 def arguments(lines, line, col):
@@ -174,41 +219,33 @@ def arguments(lines, line, col):
     name = re.match(r"\w+\s*(<[^()]*>)?\s*", lines[line][col:])
     if not name:
         return []
-    depth, args, text, start, quote, i = 0, [], "", None, None, col + name.end()
-    while line < len(lines):
-        row = lines[line]
-        while i < len(row):
-            c = row[i]
-            if quote:
-                text += c
-                if c == "\\":
-                    i += 1
-                    text += row[i:i + 1]
-                elif c == quote:
-                    quote = None
-            elif row.startswith("//", i):
-                break
-            elif depth == 0:
-                if c == "(":
-                    depth = 1
-                elif not c.isspace():
-                    return []
-            elif c in ")]}" and depth == 1 or c == "," and depth == 1:
-                if text.strip():
-                    args.append(Arg(text.strip(), *start))
-                if c != ",":
-                    return args
-                text, start = "", None
-            else:
+    depth, args, found = 0, [], []
+    for c, at, quoted in code(lines, line, col + name.end()):
+        if depth == 0:
+            if c == "(":
+                depth = 1
+            elif not c.isspace():
+                return []
+        elif depth == 1 and not quoted and c in ",)]}":
+            arg = Arg("".join(c for c, _ in found), [at for _, at in found]).part(0)
+            if arg.text:
+                args.append(arg)
+            if c != ",":
+                return args
+            found = []
+        else:
+            if not quoted:
                 depth += (c in "([{") - (c in ")]}")
-                quote = c if c in "\"'" else None
-                if start is None and not c.isspace():
-                    start = (line, i)
-                text += c
-            i += 1
-        line, i = line + 1, 0
-        text += " " if text else ""
+            found.append((c, at))
     return []
+
+
+def elements(arg):
+    """Os itens de {a, b}, ou o próprio argumento."""
+    if not (arg.text.startswith("{") and arg.text.endswith("}")):
+        return [arg]
+    inner = arg.part(1, -1)
+    return [inner.part(at, at + len(t)) for t, at in split(inner.text, ",") if t.strip()]
 
 
 def split(text, separator):
@@ -241,12 +278,24 @@ class Reader:
 
     def values(self, project, file, arg, partial=False):
         """Valores de texto de um argumento: um literal, uma constante, uma propriedade ou {a, b}."""
-        text = arg.text
-        if text.startswith("{") and text.endswith("}"):
-            parts = [Arg(t.strip(), arg.line, arg.col + 1 + at + len(t) - len(t.lstrip()))
-                     for t, at in split(text[1:-1], ",") if t.strip()]
-            return [v for p in parts for v in self.values(project, file, p, partial)]
-        return [self.value(project, file, arg, partial)]
+        found = []
+        for item in elements(arg):
+            listed = re.fullmatch(r"""\"#\{\s*'(\$\{[^}]*\})'\.split\(\s*\\?(['"])([,;])\\?\2\s*\)\s*\}\"""", item.text)
+            if listed:  # o split do Java descarta os itens vazios do fim
+                topics = fill(listed[1], project.properties[module(file)])
+                found += topics.rstrip(listed[3]).split(listed[3]) if topics else [None]
+            else:
+                found.append(self.value(project, file, item, partial))
+        return found
+
+    def verbs(self, project, file, arg):
+        """Verbos HTTP de RequestMethod.GET, HttpMethod.GET, "GET" ou {a, b}. None quando só se sabe na execução."""
+        found = []
+        for item in elements(arg):
+            name = re.search(r"\w+$", item.text)
+            constant = name and VERB_CONSTANT.fullmatch(project.at.get((file, *item.at[name.start()])) or "")
+            found.append(constant[1] if constant else self.value(project, file, item))
+        return found
 
     def value(self, project, file, arg, partial=False, depth=0):
         """partial: em URL, um pedaço desconhecido depois do começo é um parâmetro da rota."""
@@ -260,7 +309,7 @@ class Reader:
                 value = fill(literal[1], project.properties[module(file)])
             elif re.fullmatch(r"[\w.]+", clean):
                 last = at + piece.index(clean) + clean.rfind(".") + 1
-                value = self.name(project, file, arg.line, arg.col + last, clean.split(".")[-1], depth)
+                value = self.name(project, file, *arg.at[last], clean.split(".")[-1], depth)
             else:
                 value = None
             if value is None:
@@ -277,15 +326,27 @@ class Reader:
         project, use = self.defs[symbol]
         file, lines = use.file, project.text[use.file]
         if symbol not in self.reassigned:
-            rest = " ".join([lines[use.line][use.col:]] + lines[use.line + 1:use.line + 4]) if lines else ""
-            found = re.match(r"\w+\s*=\s*([^;]+);", rest)
-            if found:
-                begin = use.col + found.start(1)
-                return self.value(project, file, Arg(found[1].strip(), use.line, begin), depth=depth + 1)
+            found = []
+            for c, at, quoted in code(lines, use.line, use.col):
+                if c == ";" and not quoted:
+                    break
+                found.append((c, at))
+            rest = Arg("".join(c for c, _ in found), [at for _, at in found])
+            equals = re.match(r"\w+\s*=", rest.text)
+            if equals:
+                return self.value(project, file, rest.part(equals.end()), depth=depth + 1)
         # @Value no campo, ou no parâmetro do construtor com o mesmo nome
         found = re.search(r'@Value\(\s*"([^"]+)"\s*\)\s*(?:(?:private|protected|public|final)\s+)*[\w<>.]+\s+'
                           + re.escape(name) + r"\b", "\n".join(project.text[file]))
         return fill(found[1], project.properties[module(file)]) if found else None
+
+
+def grpc_service(reader, package, java):
+    """Nome do serviço na rede, que pode ser diferente do pacote Java. Vem da constante SERVICE_NAME do código gerado."""
+    found = reader.defs.get(f"{package} {java}Grpc#SERVICE_NAME.")
+    name = found and reader.name(found[0], *found[1][:3], "SERVICE_NAME", 0)
+    # sem o código gerado nestes repos, só a mesma classe da mesma biblioteca é com certeza o mesmo serviço
+    return name or f"{package} {java.replace('/', '.')}"
 
 
 def named(args, *names):
@@ -293,7 +354,7 @@ def named(args, *names):
     for arg in args:
         found = re.match(r"(\w+)\s*=(?!=)\s*", arg.text)
         if found and found[1] in names:
-            return Arg(arg.text[found.end():], arg.line, arg.col + found.end())
+            return arg.part(found.end())
         if not found and "value" in names:
             return arg
     return None
@@ -343,30 +404,33 @@ def endpoints(projects):
             name = bare(use.symbol)
             mapping, stub = MAPPING.fullmatch(name), STUB.match(name)
             if VERB.match(name):
-                verbs[use.file, use.owner] = VERB.match(name)[1]
+                verb = VERB.match(name)[1].upper()
+                args = args_of(use) if verb == "METHOD" else []
+                verbs[use.file, use.owner] = reader.verbs(project, use.file, args[0])[0] if args else verb
             if mapping and use.owner and use.owner.endswith(")."):
                 args, verb = args_of(use), (mapping[1] or mapping[2]).upper()
+                accepted = [verb]
                 if verb in ("REQUEST", "HTTP"):
                     method = named(args, "method")
-                    verb = re.search(r"\w+$", method.text)[0].upper() if method and "{" not in method.text else "*"
-                    verb = verb.strip('"')
+                    # sem o atributo, o servidor aceita qualquer verbo, e o do cliente fica desconhecido
+                    accepted = reader.verbs(project, use.file, method) if method else ["*" if verb == "REQUEST" else None]
                 client = class_of(use) in clients or mapping[2]
                 arg = named(args, "value", "path", "url")
                 for prefix in prefixes.get(class_of(use), [""]):
                     for path in reader.values(project, use.file, arg) if arg else [""]:
-                        known = prefix is not None and path is not None
-                        key = f"{verb} {route(('' if client else base_of(use)) + '/' + prefix + '/' + path)}" if known else None
-                        add("REST", "out" if client else "in", key, use, arg.text if arg else "")
+                        for verb in accepted or ["*"]:
+                            known = None not in (prefix, path, verb)
+                            key = f"{verb} {route(('' if client else base_of(use)) + '/' + prefix + '/' + path)}" if known else None
+                            add("REST", "out" if client else "in", key, use, arg.text if arg else "")
             elif URI.match(name) or REST_TEMPLATE.match(name):
                 args, template = args_of(use), REST_TEMPLATE.match(name)
                 if not args:
                     continue
-                verb = template[1].upper() if template else verbs.get((use.file, use.owner), "*").upper()
+                verb = template[1].upper() if template else verbs.get((use.file, use.owner))
                 if verb == "EXCHANGE":
-                    found_verb = re.search(r"HttpMethod\.(\w+)", " ".join(a.text for a in args))
-                    verb = found_verb[1] if found_verb else "*"
+                    verb = reader.verbs(project, use.file, args[1])[0] if len(args) > 1 else None
                 path = reader.value(project, use.file, args[0], partial=True)
-                add("REST", "out", f"{'*' if verb == 'METHOD' else verb} {route(path)}" if path else None, use, args[0].text)
+                add("REST", "out", f"{verb} {route(path)}" if verb and path else None, use, args[0].text)
             elif name == LISTENER and use.owner:
                 args = args_of(use)
                 arg = named(args, "topics")
@@ -381,12 +445,12 @@ def endpoints(projects):
                 topic = None if "sendDefault" in name else reader.value(project, use.file, args[0])
                 add("Kafka", "out", topic, use, args[0].text if args else "tópico padrão")
             elif stub and stub[2] not in ("build", "withDeadlineAfter") and not use.file.endswith("Grpc.java"):
-                add("gRPC", "out", f"{stub[1].replace('/', '.')}/{stub[2]}", use, stub[2])
+                add("gRPC", "out", f"{grpc_service(reader, use.symbol.split(' ')[0], stub[1])}/{stub[2]}", use, stub[2])
         defined = {u.symbol: u for u in project.uses if u.is_def}
         for symbol, parent in project.implements:
             service, use = SERVICE.match(bare(parent)), defined.get(symbol)
             if service and use and not use.file.endswith("Grpc.java"):
-                add("gRPC", "in", f"{service[1].replace('/', '.')}/{service[2]}", use._replace(owner=symbol), service[2])
+                add("gRPC", "in", f"{grpc_service(reader, parent.split(' ')[0], service[1])}/{service[2]}", use._replace(owner=symbol), service[2])
     return sorted(set(found), key=lambda e: (e.kind, e.key or "", e.side, e.repo, e.file, e.line))
 
 
@@ -442,23 +506,26 @@ def save(path, projects):
     joined, notes = links(points)
     number = {p: i for i, p in enumerate(points)}
     path.parent.mkdir(parents=True, exist_ok=True)
-    fresh = path.with_suffix(".novo")
-    fresh.unlink(missing_ok=True)
-    db = sqlite3.connect(fresh)
-    db.executescript(SCHEMA)
-    for p in projects:
-        db.executemany("insert into uso values(?,?,?,?,?,?)",
-                       ((p.name, u.file, u.line + 1, u.symbol, u.is_def, u.owner) for u in p.uses))
-        db.executemany("insert into implementa values(?,?)", p.implements)
-    db.executemany("insert into ponto values(?,?,?,?,?,?,?,?,?)",
-                   ((number[p], p.repo, p.kind, p.side, p.key, p.owner, p.file, p.line, p.raw) for p in points))
-    db.executemany("insert into ligacao values(?,?)", ((number[a], number[b]) for a, b in joined))
-    db.executemany("insert into aviso values(?,?)", ((why, number[p]) for why, p in notes))
-    db.executescript("create index uso_simbolo on uso(simbolo); create index implementa_simbolo on implementa(simbolo);"
-                     "create index ponto_metodo on ponto(metodo);")
-    db.commit()
-    db.close()
-    fresh.replace(path)  # o grafo antigo só some quando o novo está inteiro
+    handle, fresh = tempfile.mkstemp(dir=path.parent, suffix=".novo")  # um por comando, para dois não se misturarem
+    os.close(handle)
+    try:
+        with contextlib.closing(sqlite3.connect(fresh)) as db:
+            db.executescript(SCHEMA)
+            for p in projects:
+                db.executemany("insert into uso values(?,?,?,?,?,?)",
+                               ((p.name, u.file, u.line + 1, u.symbol, u.is_def, u.owner) for u in p.uses))
+                db.executemany("insert into implementa values(?,?)", p.implements)
+            db.executemany("insert into ponto values(?,?,?,?,?,?,?,?,?)",
+                           ((number[p], p.repo, p.kind, p.side, p.key, p.owner, p.file, p.line, p.raw) for p in points))
+            db.executemany("insert into ligacao values(?,?)", ((number[a], number[b]) for a, b in joined))
+            db.executemany("insert into aviso values(?,?)", ((why, number[p]) for why, p in notes))
+            db.executescript("create index uso_simbolo on uso(simbolo); create index implementa_simbolo on implementa(simbolo);"
+                             "create index ponto_metodo on ponto(metodo);")
+            db.commit()
+        os.replace(fresh, path)  # o grafo antigo só some quando o novo está inteiro
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(fresh)
     return points, joined, notes
 
 

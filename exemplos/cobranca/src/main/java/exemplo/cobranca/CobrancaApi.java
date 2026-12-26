@@ -24,4 +24,17 @@ public interface CobrancaApi {
 
     @PostMapping
     String criar(@RequestBody String corpo);
+
+    @RequestMapping(value = "/remessa", method = {
+        RequestMethod.GET,
+        RequestMethod.POST
+    })
+    void remessa();
+
+    @PostMapping(
+        "/" +
+        LOTE)
+    void lote();
+
+    String LOTE = "lote";
 }

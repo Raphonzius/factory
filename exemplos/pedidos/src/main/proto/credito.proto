@@ -1,4 +1,5 @@
 syntax = "proto3";
+package credito.v1;
 option java_package = "exemplo.credito";
 option java_multiple_files = true;
 service Credito { rpc Consultar(Pedido) returns (Resposta); rpc Reservar(Pedido) returns (Resposta); }

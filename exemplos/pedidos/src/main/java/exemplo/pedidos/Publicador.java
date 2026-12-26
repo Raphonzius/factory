@@ -55,4 +55,16 @@ public class Publicador {
         mutavel = id;
         kafka.send(mutavel, id);
     }
+
+    public void faturado(String id) {
+        kafka.send(Topicos.FATURADO, id);
+    }
+
+    public void enviado(String id) {
+        kafka.send("pedido-enviado", id);
+    }
+
+    public void entregue(String id) {
+        kafka.send("pedido-entregue", id);
+    }
 }

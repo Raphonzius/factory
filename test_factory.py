@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -32,6 +33,21 @@ def scip(*paths):
 
 
 class Reading(unittest.TestCase):
+    def test_temporary_folder_the_tools_cannot_open_is_refused(self):
+        self.assertIn("set TEMP=", factory.temp_problem("C:\\Users\\José\\Temp", "nt"))
+        self.assertIn("set TEMP=", factory.temp_problem("C:\\Users\\Ana Lima\\Temp", "nt"))
+        self.assertIn("TMPDIR", factory.temp_problem("/tmp/com espaco", "posix"))
+        self.assertIsNone(factory.temp_problem("/tmp/José", "posix"))
+        self.assertIsNone(factory.temp_problem("C:\\Users\\ana\\Temp", "nt"))
+
+    def test_temporary_folder_with_long_and_read_only_paths_is_removed(self):
+        with factory.temporary() as tmp:
+            deep = factory.long_path(tmp) / ("a" * 100) / ("b" * 100) / ("c" * 100)
+            deep.mkdir(parents=True)
+            (deep / "x").write_text("")
+            (deep / "x").chmod(0o400)
+        self.assertFalse(tmp.exists())
+
     def test_cost_present(self):
         got = factory.read_stream([USAGE, json.dumps(END)])
         self.assertEqual((got["cost"], got["tokens"], got["per_response"]), (0.0123, 120, 1))
@@ -54,6 +70,7 @@ class Reading(unittest.TestCase):
             factory.indexed_files(data[:-1])
 
 
+@unittest.skipIf(os.name == "nt", "as ferramentas falsas são scripts sh")
 class Command(unittest.TestCase):
     """Roda o comando inteiro com ferramentas falsas no PATH."""
 
@@ -66,6 +83,7 @@ class Command(unittest.TestCase):
         self.home = self.root / "home"
         lib = self.home / "tools" / f"scip-java-{factory.SCIP_JAVA}" / "lib"
         lib.mkdir(parents=True)
+        self.scip_jar(lib)
         self.repo = self.root / "SEGREDO"
         self.repo.mkdir()
         for name in ("pom.xml", "A.java", "B.java"):
@@ -76,11 +94,17 @@ class Command(unittest.TestCase):
         self.jdk = self.root / "jdk"
         (self.jdk / "bin").mkdir(parents=True)
         self.maven()
+        self.tool("javac", "exit 0")
         patches = (mock.patch.object(factory, "HOME", self.home),
                    mock.patch.dict(os.environ, {"PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"}))
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
+
+    def scip_jar(self, lib):
+        with zipfile.ZipFile(lib / f"scip-java-{factory.SCIP_JAVA}.jar", "w") as jar:
+            jar.writestr("scip-plugin.jar", "")
+            jar.writestr("javac-internals.properties", "javac.jvmOptions=\\\n--add-exports=a/b=ALL-UNNAMED,\\\n--add-exports=a/c=ALL-UNNAMED\n")
 
     def tool(self, name, body):
         path = self.bin / name
@@ -126,6 +150,24 @@ class Command(unittest.TestCase):
         self.assertIn("[ok] grok", summary)
         self.assertIn("US$ 0.0123, 120 tokens", summary)
 
+    def agent(self, end, code=0):
+        self.tool("agent", f"""case "$1" in --version) echo '2026.09.15-abc';; *) echo '{json.dumps(end)}'; exit {code};; esac""")
+        real = factory.shutil.which
+        with mock.patch.object(factory.shutil, "which", lambda n, **k: None if n == "grok" else real(n, **k)):
+            return self.check("--skip", "gasto", "--skip", "indice")
+
+    def test_agent_stands_in_for_grok(self):
+        code, summary = self.agent({"type": "result", "is_error": False,
+                                    "usage": {"inputTokens": 3, "outputTokens": 6, "cacheReadTokens": 12635, "cacheWriteTokens": 3136}})
+        self.assertEqual(code, 0)
+        self.assertIn("[aviso] grok", summary)
+        self.assertIn("15780 tokens", summary)
+
+    def test_agent_error_text_stays_on_the_machine(self):
+        code, summary = self.agent({"type": "result", "is_error": True, "result": "SEGREDO"}, 1)
+        self.assertEqual(code, 1)
+        self.assertIn("SEGREDO", self.terminal)
+
     def test_grok_without_cost_warns(self):
         self.grok({"type": "end", "usage": {"total_tokens": 120}})
         code, summary = self.check("--skip", "gasto", "--skip", "indice")
@@ -170,7 +212,8 @@ class Command(unittest.TestCase):
         self.maven("mkdir -p parcial; touch parcial/a.jar; exit 1")
         self.assertIn("não conseguiu baixar", self.index()[1])
         self.assertFalse((tool / "lib").exists())
-        self.maven("touch parcial/b.jar")
+        self.scip_jar(self.root)
+        self.maven(f'touch parcial/b.jar; cp "{self.root}"/scip-java-*.jar parcial/; exit 0')
         self.assertEqual(self.index()[0], 0)
         self.assertTrue((tool / "lib" / "b.jar").exists())
 
@@ -181,12 +224,41 @@ class Command(unittest.TestCase):
         self.maven("exit 1")
         self.assertIn("submódulos", self.index()[1])
 
-    def test_spend(self):
-        (self.root / "export.json").write_text(json.dumps(EXPORT))
-        self.tool("npx", f'while [ "$1" != -o ]; do shift; done; cp "{self.root}/export.json" "$2"')
-        code, summary = self.check("--skip", "grok", "--skip", "indice")
-        self.assertEqual(code, 0)
-        self.assertIn("30 dias: USD 900.50", summary)
+    def spend(self, sync="exit 0", used="cursor"):
+        (self.root / "used.json").write_text(json.dumps(EXPORT))
+        empty = {**EXPORT, "summary": [{"cost": 0}], "periods": [{"models": [], "activity": []}]}
+        (self.root / "empty.json").write_text(json.dumps(empty))
+        self.tool("npx", f"""case "$*" in *--sync*) touch "{self.root}/synced"; {sync};; *"--provider {used} "*) f=used;; *) f=empty;; esac
+while [ "$1" != -o ]; do shift; done; cp "{self.root}/$f.json" "$2\"""")
+        return self.check("--skip", "grok", "--skip", "indice")[1]
+
+    def test_spend_of_the_app(self):
+        summary = self.spend()
+        self.assertIn("[ok] gasto", summary)
+        self.assertIn("aplicativo, 30 dias: USD 900.50", summary)
+        self.assertNotIn("comando grok", summary)
+
+    def test_spend_of_the_app_without_the_account(self):
+        summary = self.spend(sync="echo SEGREDO; exit 1")
+        self.assertIn("[aviso] gasto", summary)
+        self.assertIn("USD 900.50", summary)
+        self.assertIn("import cursor ARQUIVO.csv", summary)
+        self.assertIn("SEGREDO", self.terminal)
+
+    def test_spend_of_the_command_needs_no_account(self):
+        self.assertIn("[ok] gasto", self.spend(sync="exit 1", used="grok"))
+
+    def test_no_spend(self):
+        self.assertIn("nenhum uso do Grok", self.spend(used="nada"))
+
+    def test_account_is_not_read_when_turned_off(self):
+        with mock.patch.dict(os.environ, {"CODEBURN_CURSOR_SYNC": "0"}):
+            self.assertIn("[aviso] gasto", self.spend())
+        self.assertFalse((self.root / "synced").exists())
+
+    def test_missing_grok_says_how_to_install(self):
+        with mock.patch.object(factory.shutil, "which", lambda n, **k: None):
+            self.assertIn("cli/unified/install", self.check("--skip", "gasto", "--skip", "indice")[1])
 
     def test_index_success_without_file_fails(self):
         self.tool("java", "exit 0")
@@ -269,6 +341,26 @@ class Command(unittest.TestCase):
     def test_index_of_other_files_fails(self):
         self.java(scip("Outro.java"))
         self.assertEqual(self.index()[0], 1)
+
+    def grafo(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = factory.main(["grafo", str(self.repo)])
+        return code, out.getvalue()
+
+    def test_graph_warns_about_files_outside_the_index(self):
+        self.java(scip("A.java"))
+        code, out = self.grafo()
+        self.assertEqual(code, 0)
+        self.assertIn("1 de 2 arquivos", out)
+        self.assertIn("B.java", out)
+
+    def test_graph_refuses_an_index_of_other_files(self):
+        self.java(scip("Outro.java"))
+        code, out = self.grafo()
+        self.assertEqual(code, 1)
+        self.assertIn("não cobre nenhum", out)
+        self.assertFalse((factory.HOME / "grafo.db").exists())
 
     def test_repo_is_untouched_and_pending_changes_are_reported(self):
         self.java(scip("A.java", "B.java"))
