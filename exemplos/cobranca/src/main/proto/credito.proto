@@ -1,0 +1,6 @@
+syntax = "proto3";
+option java_package = "exemplo.credito";
+option java_multiple_files = true;
+service Credito { rpc Consultar(Pedido) returns (Resposta); rpc Reservar(Pedido) returns (Resposta); }
+message Pedido { string cliente = 1; }
+message Resposta { bool aprovado = 1; }
