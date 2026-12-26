@@ -35,13 +35,15 @@ class Failure(Exception):
 def run(cmd, timeout, cwd=None, env=None):
     exe = shutil.which(cmd[0], path=(env or os.environ).get("PATH"))
     if not exe:
-        raise Failure(f"`{cmd[0]}` não está instalado ou não está no PATH")
+        raise Failure(f"`{Path(cmd[0]).name}` não está instalado ou não está no PATH")
     try:
         # stdin fechado: nenhuma ferramenta pode ficar esperando resposta
         return subprocess.run([exe, *cmd[1:]], cwd=cwd, env=env, timeout=timeout, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, encoding="utf-8", errors="replace")
     except subprocess.TimeoutExpired:
-        raise Failure(f"`{cmd[0]}` não terminou em {timeout} s")
+        raise Failure(f"`{Path(cmd[0]).name}` não terminou em {timeout} s")
+    except OSError as e:  # por exemplo, um script cujo interpretador foi removido
+        raise Failure(f"`{Path(cmd[0]).name}` está instalado, mas não abre", str(e))
 
 
 def tail(r, n=1500):
@@ -185,12 +187,13 @@ def check_gasto(args):
 def scip_classpath(maven):
     tool = HOME / "tools" / f"scip-java-{SCIP_JAVA}"
     lib = tool / "lib"
-    if not (lib / f"scip-java-{SCIP_JAVA}.jar").exists():
+    if not lib.exists():
         tool.mkdir(parents=True, exist_ok=True)
         (tool / "pom.xml").write_text(POM, encoding="utf-8")
-        r = run([maven, "-B", "-q", "dependency:copy-dependencies", "-DoutputDirectory=lib"], 900, cwd=tool)
+        r = run([maven, "-B", "-q", "dependency:copy-dependencies", "-DoutputDirectory=parcial"], 900, cwd=tool)
         if r.returncode:
             raise Failure("o Maven não conseguiu baixar o scip-java", tail(r))
+        (tool / "parcial").rename(lib)  # só vira `lib` quando a cópia terminou
     return str(lib / "*")
 
 
@@ -260,6 +263,8 @@ def check_indice(args):
     public, state = [], "ok"
     if run(["git", "-C", str(folder), "status", "--porcelain", "."], 60).stdout.strip():
         public.append("há mudanças não commitadas, que não entraram no índice")
+    if (root / ".gitmodules").exists():
+        public.append("o repo tem submódulos do git, que não entram na compilação")
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp).resolve()
         clone, index = tmp / "repo", tmp / "index.scip"
@@ -281,7 +286,8 @@ def check_indice(args):
         # o scip-java pode terminar com código 0 sem gerar o índice
         if r.returncode or not index.exists():
             plain = run([maven, *goals], 1800, cwd=project, env=env)
-            raise Failure(explain(r, plain, java), build_errors(plain if plain.returncode else r, project))
+            raise Failure("\n  ".join([explain(r, plain, java), *public]),
+                          build_errors(plain if plain.returncode else r, project))
         try:
             indexed = indexed_files(index.read_bytes())
         except ValueError as e:

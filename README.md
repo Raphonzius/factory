@@ -24,7 +24,7 @@ O `--repo` pode ser uma subpasta do repo git, desde que ela tenha um `pom.xml`. 
 JAVA_HOME=/caminho/do/jdk-21 python3 factory.py check --repo ~/caminho/do/repo
 ```
 
-O projeto precisa compilar na máquina. Quando o índice falha, o comando compila de novo sem o scip-java e diz se o problema é do projeto ou do indexador. Projetos Gradle ainda não funcionam.
+O projeto precisa compilar na máquina. Quando o índice falha, o comando compila de novo sem o scip-java e diz se o problema é do projeto ou do indexador. Projetos Gradle e submódulos do git ainda não funcionam.
 
 Um `aviso` não reprova a etapa, mas pede atenção. Por exemplo, o Grok pode omitir o custo quando o login é por conta, e não por chave de API.
 
@@ -33,6 +33,8 @@ Opções úteis:
 - `--model NOME` testa um modelo específico. Pode repetir.
 - `--mvn-arg=-Pperfil` passa um argumento ao Maven. Pode repetir.
 - `--skip gasto` pula uma checagem.
+
+A compilação roda com as permissões do seu usuário, como um `mvn compile` normal. Use só em repos em que você confia.
 
 ### O que sai da máquina
 

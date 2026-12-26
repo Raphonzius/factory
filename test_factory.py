@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -65,7 +66,6 @@ class Command(unittest.TestCase):
         self.home = self.root / "home"
         lib = self.home / "tools" / f"scip-java-{factory.SCIP_JAVA}" / "lib"
         lib.mkdir(parents=True)
-        (lib / f"scip-java-{factory.SCIP_JAVA}.jar").touch()
         self.repo = self.root / "SEGREDO"
         self.repo.mkdir()
         for name in ("pom.xml", "A.java", "B.java"):
@@ -153,6 +153,33 @@ class Command(unittest.TestCase):
         self.tool("lento", "exec sleep 5")
         with self.assertRaisesRegex(factory.Failure, "não terminou"):
             factory.run(["lento"], 0.2)
+
+    def test_tool_that_does_not_start_fails_only_its_check(self):
+        (self.bin / "grok").write_text("#!/SEGREDO/nao-existe\n")
+        (self.bin / "grok").chmod(0o755)
+        self.java(scip("A.java", "B.java"))
+        code, summary = self.check("--skip", "gasto", "--repo", str(self.repo))
+        self.assertEqual(code, 1)
+        self.assertIn("`grok` está instalado, mas não abre", summary)
+        self.assertIn("[ok] indice", summary)
+
+    def test_interrupted_download_is_not_reused(self):
+        self.java(scip("A.java", "B.java"))
+        tool = self.home / "tools" / f"scip-java-{factory.SCIP_JAVA}"
+        shutil.rmtree(tool)
+        self.maven("mkdir -p parcial; touch parcial/a.jar; exit 1")
+        self.assertIn("não conseguiu baixar", self.index()[1])
+        self.assertFalse((tool / "lib").exists())
+        self.maven("touch parcial/b.jar")
+        self.assertEqual(self.index()[0], 0)
+        self.assertTrue((tool / "lib" / "b.jar").exists())
+
+    def test_submodules_are_reported_when_the_build_fails(self):
+        (self.repo / ".gitmodules").write_text("")
+        self.commit()
+        self.tool("java", "exit 1")
+        self.maven("exit 1")
+        self.assertIn("submódulos", self.index()[1])
 
     def test_spend(self):
         (self.root / "export.json").write_text(json.dumps(EXPORT))
