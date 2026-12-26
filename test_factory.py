@@ -33,6 +33,13 @@ def scip(*paths):
 
 
 class Reading(unittest.TestCase):
+    def test_temporary_folder_the_tools_cannot_open_is_refused(self):
+        self.assertIn("set TEMP=", factory.temp_problem("C:\\Users\\José\\Temp", "nt"))
+        self.assertIn("set TEMP=", factory.temp_problem("C:\\Users\\Ana Lima\\Temp", "nt"))
+        self.assertIn("TMPDIR", factory.temp_problem("/tmp/com espaco", "posix"))
+        self.assertIsNone(factory.temp_problem("/tmp/José", "posix"))
+        self.assertIsNone(factory.temp_problem("C:\\Users\\ana\\Temp", "nt"))
+
     def test_temporary_folder_with_long_and_read_only_paths_is_removed(self):
         with factory.temporary() as tmp:
             deep = factory.long_path(tmp) / ("a" * 100) / ("b" * 100) / ("c" * 100)

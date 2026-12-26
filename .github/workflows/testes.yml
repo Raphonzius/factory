@@ -25,3 +25,21 @@ jobs:
         with:
           python-version: "3.15"
       - run: python -m unittest -v
+      # pasta temporária com acento: funciona no Linux; no Windows o protoc não abre, e a factory recusa com instrução
+      - if: runner.os == 'Linux'
+        run: mkdir "$RUNNER_TEMP/José" && TMPDIR="$RUNNER_TEMP/José" python -m unittest test_graph.Examples
+      - if: runner.os == 'Windows'
+        shell: python
+        run: |
+          import os, pathlib, sys, tempfile
+          sys.path.insert(0, ".")
+          import factory
+          folder = pathlib.Path(os.environ["RUNNER_TEMP"], "José")
+          folder.mkdir()
+          tempfile.tempdir = str(folder)
+          try:
+              with factory.temporary():
+                  sys.exit("a pasta com acento deveria ser recusada")
+          except factory.Failure as e:
+              print(ascii(str(e)))
+          assert not os.listdir(folder)

@@ -345,13 +345,22 @@ def long_path(path):
     return Path(f"\\\\?\\{path}") if os.name == "nt" else path
 
 
+def temp_problem(path, system):
+    # o plugin do scip-java separa as opções por espaço; no Windows, o protoc não abre pastas com acento
+    if re.search(r"\s", path) or system == "nt" and not path.isascii():
+        fix = "crie C:\\temp e rode antes: set TEMP=C:\\temp& set TMP=C:\\temp" if system == "nt" else "aponte TMPDIR para outra"
+        return f"a pasta temporária tem espaço ou acento no caminho; {fix}"
+    return None
+
+
 @contextlib.contextmanager
 def temporary():
     """Pasta temporária que some mesmo com os arquivos só de leitura do git e os caminhos longos do Windows."""
     tmp = Path(tempfile.mkdtemp()).resolve()
-    if re.search(r"\s", str(tmp)):  # o plugin do scip-java separa as opções por espaço
+    problem = temp_problem(str(tmp), os.name)
+    if problem:
         tmp.rmdir()
-        raise Failure(f"a pasta temporária tem espaço no caminho; aponte {'TEMP' if os.name == 'nt' else 'TMPDIR'} para outra")
+        raise Failure(problem)
     try:
         yield tmp
     finally:

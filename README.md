@@ -59,6 +59,8 @@ python3 factory.py grafo ~/repos/pedidos ~/repos/cobranca
 python3 factory.py impacto Calculo#total
 ```
 
+No Windows, a pasta temporária não pode ter espaço nem acento no caminho, o que acontece quando o nome de usuário tem. Nesse caso, a factory para e mostra como apontar para outra pasta.
+
 O primeiro comando compila cada projeto em um clone temporário e grava `~/.factory/grafo.db`, em SQLite. Passe sempre todos os repos, porque o grafo é refeito do zero. Se um deles falhar, o grafo anterior fica como estava. Se um repo usa a biblioteca de outro, instale a biblioteca antes com `mvn install`. Se os contratos gRPC ficam em um repo próprio, passe esse repo também, porque é dele que sai o nome do serviço.
 
 O segundo comando mostra quem é afetado por uma mudança, inclusive em outro repo:
