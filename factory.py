@@ -32,13 +32,13 @@ class Failure(Exception):
         self.public, self.detail = public, detail
 
 
-def run(cmd, timeout, cwd=None):
-    exe = shutil.which(cmd[0])
+def run(cmd, timeout, cwd=None, env=None):
+    exe = shutil.which(cmd[0], path=(env or os.environ).get("PATH"))
     if not exe:
         raise Failure(f"`{cmd[0]}` não está instalado ou não está no PATH")
     try:
         # stdin fechado: nenhuma ferramenta pode ficar esperando resposta
-        return subprocess.run([exe, *cmd[1:]], cwd=cwd, timeout=timeout, stdin=subprocess.DEVNULL,
+        return subprocess.run([exe, *cmd[1:]], cwd=cwd, env=env, timeout=timeout, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, encoding="utf-8", errors="replace")
     except subprocess.TimeoutExpired:
         raise Failure(f"`{cmd[0]}` não terminou em {timeout} s")
@@ -182,16 +182,58 @@ def check_gasto(args):
     return "ok", public, ""
 
 
-def scip_classpath():
+def scip_classpath(maven):
     tool = HOME / "tools" / f"scip-java-{SCIP_JAVA}"
     lib = tool / "lib"
     if not (lib / f"scip-java-{SCIP_JAVA}.jar").exists():
         tool.mkdir(parents=True, exist_ok=True)
         (tool / "pom.xml").write_text(POM, encoding="utf-8")
-        r = run(["mvn", "-B", "-q", "dependency:copy-dependencies", "-DoutputDirectory=lib"], 900, cwd=tool)
+        r = run([maven, "-B", "-q", "dependency:copy-dependencies", "-DoutputDirectory=lib"], 900, cwd=tool)
         if r.returncode:
             raise Failure("o Maven não conseguiu baixar o scip-java", tail(r))
     return str(lib / "*")
+
+
+def java_of_maven(maven, cwd):
+    """Versão do Java que o Maven usa e o ambiente em que o scip-java usa esse mesmo Java."""
+    r = run([maven, "-version"], 300, cwd=cwd)
+    found = re.search(r"Java version: ([^,\s]+).*?runtime: ([^\n]+)", r.stdout)
+    if r.returncode or not found:
+        raise Failure("`mvn -version` falhou", tail(r))
+    home = Path(found.group(2).strip())
+    if home.name == "jre":  # no Java 8, o Maven aponta para a pasta jre dentro do JDK
+        home = home.parent
+    # o scip-java chama o `javac` do PATH e ignora o JAVA_HOME
+    return found.group(1), {**os.environ, "JAVA_HOME": str(home),
+                            "PATH": f"{home / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+
+
+NOISE = r"WARNING:|Picked up|^\[ERROR\] (-> )?\[Help 1\]|Re-run Maven|re-run Maven|For more information"
+
+
+def build_errors(r, folder):
+    """As linhas de erro do Maven, sem repetição e sem o caminho da pasta temporária."""
+    text = (r.stdout + r.stderr).replace(f"{folder}{os.sep}", "")
+    lines = [l for l in text.splitlines() if re.search(r"\[ERROR\]|\berror:", l)
+             and l.strip() != "[ERROR]" and not re.search(NOISE, l)]
+    return "\n".join(list(dict.fromkeys(lines))[:30]) or tail(r)
+
+
+def has_code(path):
+    """Falso para arquivo só com comentários, que não gera nada para indexar."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return bool(re.search(r"\b(class|interface|enum|record)\b", re.sub(r"/\*.*?\*/|//[^\n]*", "", text, flags=re.S)))
+
+
+def explain(r, plain, java):
+    """Por que não há índice, comparando com a compilação sem o scip-java."""
+    if plain.returncode == 0:
+        if r.returncode:
+            return "o projeto compila, mas o scip-java falhou"
+        return "a compilação passou, mas o índice não foi gerado; o POM pode desligar o `fork` do compilador"
+    if re.search(r"Non-resolvable|Could not (resolve|collect) dependencies|could not be resolved", plain.stdout):
+        return "o projeto não compila nesta máquina: o Maven não achou uma dependência"
+    return f"o projeto não compila com o Java {java}, mesmo sem o scip-java; confira o `JAVA_HOME`"
 
 
 def check_indice(args):
@@ -199,43 +241,59 @@ def check_indice(args):
         return "aviso", ["não conferido: faltou `--repo`"], ""
     if os.name == "nt":
         raise Failure("o scip-java usa scripts bash; no Windows, rode este comando dentro do WSL")
-    repo = Path(args.repo).expanduser().resolve()
-    top = run(["git", "-C", str(repo), "rev-parse", "--show-toplevel"], 60)
-    if top.returncode or Path(top.stdout.strip()).resolve() != repo:
-        raise Failure("`--repo` precisa ser a raiz de um repo git", tail(top))
-    if not (repo / "pom.xml").exists():
-        raise Failure("esta versão só indexa repos Maven, e não há `pom.xml` na raiz")
-    java = re.search(r"Java version: ([\w.+-]+)", run(["mvn", "-version"], 60).stdout)
-    public = [f"Java usado pelo Maven: {java.group(1) if java else 'não identificado'}"]
-    classpath = scip_classpath()
-    state = "ok"
-    if run(["git", "-C", str(repo), "status", "--porcelain"], 60).stdout.strip():
+    folder = Path(args.repo).expanduser().resolve()
+    top = run(["git", "-C", str(folder), "rev-parse", "--show-toplevel"], 60)
+    if top.returncode:
+        raise Failure("`--repo` precisa estar dentro de um repo git", tail(top))
+    root = Path(top.stdout.strip()).resolve()
+    listed = run(["git", "-C", str(folder), "ls-tree", "-r", "-z", "--name-only", "HEAD"], 60).stdout.split("\0")
+    sources = {f for f in listed if f.endswith(".java")
+               and not f.endswith(("package-info.java", "module-info.java"))}
+    if not sources:
+        raise Failure("não há arquivo Java commitado nessa pasta")
+    if "pom.xml" not in listed:
+        poms = [f for f in listed if f.endswith("/pom.xml")]
+        if poms:
+            raise Failure("não há `pom.xml` nessa pasta, mas há em subpastas; passe uma delas em `--repo`",
+                          "\n".join(poms[:20]))
+        raise Failure("esta versão só indexa projetos Maven, e não há `pom.xml` commitado nessa pasta")
+    public, state = [], "ok"
+    if run(["git", "-C", str(folder), "status", "--porcelain", "."], 60).stdout.strip():
         public.append("há mudanças não commitadas, que não entraram no índice")
     with tempfile.TemporaryDirectory() as tmp:
-        clone, index = Path(tmp) / "repo", Path(tmp) / "index.scip"
-        r = run(["git", "clone", "-q", "--no-hardlinks", str(repo), str(clone)], 600)
+        tmp = Path(tmp).resolve()
+        clone, index = tmp / "repo", tmp / "index.scip"
+        r = run(["git", "clone", "-q", "--no-hardlinks", str(root), str(clone)], 600)
         if r.returncode:
             raise Failure("não consegui clonar o repo para uma pasta temporária", tail(r))
-        r = run(["java", "-cp", classpath, "org.scip_code.scip_java.ScipJava", "index",
-                 "--build-tool=maven", "--output", str(index), "--",
-                 "-B", "-DskipTests", *args.mvn_arg, "clean", "test-compile"], 1800, cwd=clone)
+        project = clone
+        for part in folder.relative_to(root).parts:  # o scip-java 0.14.2 falha com espaço no caminho
+            project = (project / part).rename(project / re.sub(r"\s", "_", part))
+        wrapper = project / "mvnw"
+        maven = str(wrapper) if os.access(wrapper, os.X_OK) else "mvn"  # a mesma escolha do scip-java
+        java, env = java_of_maven(maven, project)
+        if int(java.split(".")[0]) < 17:
+            raise Failure(f"o Maven usa o Java {java}, e o scip-java precisa do 17 ou mais novo")
+        public.insert(0, f"Java usado pelo Maven: {java}")
+        goals = ["-B", "-DskipTests", *args.mvn_arg, "clean", "test-compile"]
+        r = run(["java", "-cp", scip_classpath(maven), "org.scip_code.scip_java.ScipJava", "index",
+                 "--build-tool=maven", "--output", str(index), "--", *goals], 1800, cwd=project, env=env)
         # o scip-java pode terminar com código 0 sem gerar o índice
         if r.returncode or not index.exists():
-            if r.returncode:
-                raise Failure("o índice não foi gerado", tail(r, 4000))
-            raise Failure("a compilação passou, mas o índice não foi gerado; o POM pode desligar o `fork` do compilador",
-                          tail(r, 4000))
+            plain = run([maven, *goals], 1800, cwd=project, env=env)
+            raise Failure(explain(r, plain, java), build_errors(plain if plain.returncode else r, project))
         try:
             indexed = indexed_files(index.read_bytes())
         except ValueError as e:
             raise Failure(str(e))
-    listed = run(["git", "-C", str(repo), "ls-tree", "-r", "-z", "--name-only", "HEAD"], 60).stdout
-    sources = {f for f in listed.split("\0") if f.endswith(".java")
-               and not f.endswith(("package-info.java", "module-info.java"))}
-    missing = sorted(sources - indexed)
-    if not sources - set(missing):
-        raise Failure("o índice foi gerado, mas não cobre nenhum arquivo Java do repo")
+        missing = sorted(f for f in sources - indexed if has_code(project / f))
+    empty = len(sources - indexed) - len(missing)
+    sources = (sources & indexed) | set(missing)
+    if len(missing) == len(sources):
+        raise Failure("o índice foi gerado, mas não cobre nenhum arquivo Java do projeto")
     public.append(f"{len(sources) - len(missing)} de {len(sources)} arquivos Java no índice")
+    if empty:
+        public.append(f"{empty} arquivo(s) Java sem código, só com comentários, não entraram na conta")
     detail = ""
     if missing:
         state = "aviso"
@@ -272,7 +330,7 @@ def check(args):
 def main(argv):
     parser = argparse.ArgumentParser(prog="factory")
     command = parser.add_subparsers(dest="command", required=True).add_parser("check")
-    command.add_argument("--repo", help="raiz de um repo Java com Maven")
+    command.add_argument("--repo", help="pasta de um projeto Maven dentro de um repo git")
     command.add_argument("--model", action="append", default=[], help="modelo a testar; pode repetir")
     command.add_argument("--mvn-arg", action="append", default=[], help="argumento extra do Maven, como --mvn-arg=-Pdev")
     command.add_argument("--skip", action="append", default=[], choices=CHECKS)

@@ -69,11 +69,13 @@ class Command(unittest.TestCase):
         self.repo = self.root / "SEGREDO"
         self.repo.mkdir()
         for name in ("pom.xml", "A.java", "B.java"):
-            (self.repo / name).write_text("x")
-        git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+            (self.repo / name).write_text("class X {}")
+        self.git = ["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
         for args in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "x"]):
-            subprocess.run(git + args, check=True)
-        self.tool("mvn", "echo 'Java version: 25.0.1, vendor: x'")
+            subprocess.run(self.git + args, check=True)
+        self.jdk = self.root / "jdk"
+        (self.jdk / "bin").mkdir(parents=True)
+        self.maven()
         patches = (mock.patch.object(factory, "HOME", self.home),
                    mock.patch.dict(os.environ, {"PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"}))
         for p in patches:
@@ -85,6 +87,16 @@ class Command(unittest.TestCase):
         path.write_text("#!/bin/sh\n" + body + "\n")
         path.chmod(0o755)
 
+    def maven(self, build="exit 0", path=None):
+        body = (f"""[ "$1" = -version ] && {{ echo 'Java version: 21.0.1, vendor: x, runtime: {self.jdk}'; exit 0; }}\n""" + build)
+        self.tool("mvn", body)
+        if path:
+            (self.bin / "mvn").rename(path)
+
+    def commit(self):
+        for args in (["add", "-A"], ["commit", "-q", "-m", "y"]):
+            subprocess.run(self.git + args, check=True)
+
     def grok(self, end):
         self.tool("grok", f"""case "$1" in
 --version) echo 'grok 1.0.118';; models) echo 'grok-4.7';;
@@ -92,7 +104,7 @@ class Command(unittest.TestCase):
 
     def java(self, data):
         (self.root / "fake.scip").write_bytes(data)
-        self.tool("java", f'while [ "$1" != --output ]; do shift; done; echo lixo > A.java; cp "{self.root}/fake.scip" "$2"')
+        self.tool("java", f'case "$PWD" in *" "*) exit 1;; esac; while [ "$1" != --output ]; do shift; done; echo lixo > A.java; cp "{self.root}/fake.scip" "$2"')
 
     def check(self, *args):
         out = io.StringIO()
@@ -130,7 +142,7 @@ class Command(unittest.TestCase):
     def test_missing_tool_fails_only_its_check(self):
         real = factory.shutil.which
         self.java(scip("A.java", "B.java"))
-        with mock.patch.object(factory.shutil, "which", lambda n: None if n in ("grok", "npx") else real(n)):
+        with mock.patch.object(factory.shutil, "which", lambda n, **k: None if n in ("grok", "npx") else real(n, **k)):
             code, summary = self.check("--repo", str(self.repo))
         self.assertEqual(code, 1)
         self.assertIn("[falha] grok", summary)
@@ -155,6 +167,61 @@ class Command(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("mas o índice não foi gerado", summary)
 
+    def test_scip_uses_the_same_jdk_as_maven(self):
+        self.java(scip("A.java", "B.java"))
+        (self.bin / "java").rename(self.jdk / "bin" / "java")
+        self.tool("java", "exit 1")
+        self.assertEqual(self.index()[0], 0)
+
+    def test_project_that_does_not_compile_is_not_blamed_on_scip(self):
+        self.tool("java", "exit 1")
+        self.maven("echo '[ERROR] SEGREDO.java: cannot find symbol -> [Help 1]'; echo '[ERROR] [Help 1] http'; exit 1")
+        code, summary = self.index()
+        self.assertEqual(code, 1)
+        self.assertIn("não compila com o Java 21.0.1, mesmo sem o scip-java", summary)
+        self.assertIn("SEGREDO.java: cannot find symbol", self.terminal)
+        self.assertNotIn("[Help 1] http", self.terminal)
+
+    def test_missing_dependency(self):
+        self.tool("java", "exit 1")
+        self.maven("echo '[ERROR] Could not resolve dependencies for project SEGREDO'; exit 1")
+        self.assertIn("não achou uma dependência", self.index()[1])
+
+    def test_scip_failure_on_a_healthy_project(self):
+        self.tool("java", "exit 1")
+        self.assertIn("o projeto compila, mas o scip-java falhou", self.index()[1])
+
+    def test_project_in_a_subfolder(self):
+        sub = self.repo / "SEGREDO api"
+        sub.mkdir()
+        for name in ("pom.xml", "A.java", "B.java"):
+            (self.repo / name).rename(sub / name)
+        self.commit()
+        self.java(scip("A.java", "B.java"))
+        self.assertIn("passe uma delas", self.index()[1])
+        self.assertIn("SEGREDO api/pom.xml", self.terminal)
+        code, summary = self.check("--skip", "grok", "--skip", "gasto", "--repo", str(sub))
+        self.assertEqual(code, 0)
+        self.assertIn("2 de 2 arquivos", summary)
+
+    def test_wrapper_is_enough_without_mvn(self):
+        self.maven(path=self.repo / "mvnw")
+        self.commit()
+        self.java(scip("A.java", "B.java"))
+        real = factory.shutil.which
+        with mock.patch.object(factory.shutil, "which", lambda n, **k: None if n == "mvn" else real(n, **k)):
+            self.assertEqual(self.index()[0], 0)
+
+    def test_old_jdk(self):
+        self.tool("mvn", f"echo 'Java version: 1.8.0_402, vendor: x, runtime: {self.jdk}/jre'")
+        self.assertIn("precisa do 17", self.index()[1])
+
+    def test_repo_without_java(self):
+        for name in ("A.java", "B.java"):
+            (self.repo / name).unlink()
+        self.commit()
+        self.assertIn("não há arquivo Java", self.index()[1])
+
     def test_partial_index_warns(self):
         self.java(scip("A.java"))
         code, summary = self.index()
@@ -162,6 +229,15 @@ class Command(unittest.TestCase):
         self.assertIn("[aviso] indice", summary)
         self.assertIn("1 de 2 arquivos", summary)
         self.assertIn("B.java", self.terminal)
+
+    def test_file_with_only_comments_does_not_count(self):
+        (self.repo / "B.java").write_text("/* class B */\n// class B {}\n")
+        self.commit()
+        self.java(scip("A.java"))
+        code, summary = self.index()
+        self.assertIn("[ok] indice", summary)
+        self.assertIn("1 de 1 arquivos", summary)
+        self.assertIn("1 arquivo(s) Java sem código", summary)
 
     def test_index_of_other_files_fails(self):
         self.java(scip("Outro.java"))
