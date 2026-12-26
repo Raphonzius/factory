@@ -69,16 +69,19 @@ def tail(r, n=1500):
 
 # --- leitura das saídas ---
 
+def read_json(line):
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return {}
+    return event if isinstance(event, dict) else {}
+
+
 def read_stream(lines):
     """Lê o streaming-json do grok. Custo ausente é None, nunca zero."""
     out = {"cost": None, "tokens": None, "per_response": 0, "error": None}
     for line in lines:
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict):
-            continue
+        event = read_json(line)
         kind = event.get("type")
         if kind == "usage":
             out["per_response"] += 1
@@ -144,7 +147,32 @@ def indexed_files(data):
 
 # --- checagens: devolvem (estado, linhas compartilháveis, detalhe local) ---
 
+def check_agent(args):
+    """O comando do Cursor, para quem ainda não tem o `grok`. Ele informa os tokens, mas não o custo."""
+    version = run(["agent", "--version"], 60)
+    found = re.search(r"\d+\.\d+[\w.-]*", version.stdout)
+    public, detail, state = [f"`grok` não instalado; usei o `agent`, versão: {found.group() if found else 'não identificada'}"], "", "aviso"
+    for model in args.model or [None]:
+        name = model or "modelo padrão"
+        with tempfile.TemporaryDirectory() as empty:  # pasta vazia: nenhum código vai no contexto
+            r = run(["agent", "-p", "Responda apenas: ok", "--output-format", "json", "--mode", "ask", "--trust",
+                     *(["--model", model] if model else [])], 180, cwd=empty)
+        end = next((e for e in map(read_json, reversed(r.stdout.splitlines())) if e.get("type") == "result"), {})
+        usage = end.get("usage") or {}
+        if r.returncode or not end or end.get("is_error"):
+            state = "falha"
+            public.append(f"{name}: a chamada falhou")
+            detail += f"\n{name}:\n{tail(r)}"
+        elif not usage:
+            public.append(f"{name}: respondeu sem informar tokens")
+        else:
+            public.append(f"{name}: custo não informado, {sum(v for v in usage.values() if isinstance(v, int))} tokens")
+    return state, public, detail
+
+
 def check_grok(args):
+    if not shutil.which("grok") and shutil.which("agent"):
+        return check_agent(args)
     public, detail, state = [], "", "ok"
     version = run(["grok", "--version"], 60)
     found = re.search(r"\d+\.\d+[\w.-]*", version.stdout)
@@ -358,7 +386,10 @@ def indexed(path, mvn_arg, public):
         r = run([maven, "-Dmaven.compiler.useIncrementalCompilation=false", "-Dmaven.compiler.compilerId=javac",
                  f"-Dmaven.compiler.executable={command}", "-Dmaven.compiler.fork=true", *goals], 1800, cwd=project, env=scip)
         if r.returncode == 0:
-            r = run(["java", "-cp", str(lib / "*"), "org.scip_code.scip_java.ScipJava", "aggregate",
+            r = run(["javac", "-proc:none", "-encoding", "UTF-8", "-cp", str(lib / "*"), "-d", str(tmp / "correcao"),
+                     str(Path(__file__).resolve().with_name("ScipWriter.java"))], 300, env=env)
+        if r.returncode == 0:
+            r = run(["java", "-cp", f"{tmp / 'correcao'}{os.pathsep}{lib / '*'}", "org.scip_code.scip_java.ScipJava", "aggregate",
                      "--output", str(index), "--targetroot", str(tmp / "scip")], 900, cwd=project, env=env)
         if r.returncode or not index.exists():
             plain = run([maven, *goals], 1800, cwd=project, env=env)

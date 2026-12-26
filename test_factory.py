@@ -79,6 +79,7 @@ class Command(unittest.TestCase):
         self.jdk = self.root / "jdk"
         (self.jdk / "bin").mkdir(parents=True)
         self.maven()
+        self.tool("javac", "exit 0")
         patches = (mock.patch.object(factory, "HOME", self.home),
                    mock.patch.dict(os.environ, {"PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"}))
         for p in patches:
@@ -133,6 +134,24 @@ class Command(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("[ok] grok", summary)
         self.assertIn("US$ 0.0123, 120 tokens", summary)
+
+    def agent(self, end, code=0):
+        self.tool("agent", f"""case "$1" in --version) echo '2026.09.15-abc';; *) echo '{json.dumps(end)}'; exit {code};; esac""")
+        real = factory.shutil.which
+        with mock.patch.object(factory.shutil, "which", lambda n, **k: None if n == "grok" else real(n, **k)):
+            return self.check("--skip", "gasto", "--skip", "indice")
+
+    def test_agent_stands_in_for_grok(self):
+        code, summary = self.agent({"type": "result", "is_error": False,
+                                    "usage": {"inputTokens": 3, "outputTokens": 6, "cacheReadTokens": 12635, "cacheWriteTokens": 3136}})
+        self.assertEqual(code, 0)
+        self.assertIn("[aviso] grok", summary)
+        self.assertIn("15780 tokens", summary)
+
+    def test_agent_error_text_stays_on_the_machine(self):
+        code, summary = self.agent({"type": "result", "is_error": True, "result": "SEGREDO"}, 1)
+        self.assertEqual(code, 1)
+        self.assertIn("SEGREDO", self.terminal)
 
     def test_grok_without_cost_warns(self):
         self.grok({"type": "end", "usage": {"total_tokens": 120}})
