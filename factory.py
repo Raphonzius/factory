@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
-"""Software factory, etapa 0: confere se a máquina tem o que a factory precisa.
+"""Software factory: confere a máquina (check) e monta o grafo entre repos (grafo, impacto).
 
   factory.py check [--repo CAMINHO] [--model NOME]... [--mvn-arg ARG]... [--skip grok|gasto|indice]...
+  factory.py grafo CAMINHO... [--mvn-arg ARG]...
+  factory.py impacto Classe#metodo
 """
 import argparse
+import contextlib
 import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 from datetime import date, timedelta
 from pathlib import Path
+
+import graph
 
 HOME = Path(os.environ.get("FACTORY_HOME", Path.home() / ".factory"))
 CODEBURN = "codeburn@0.9.29"
@@ -239,28 +245,27 @@ def explain(r, plain, java):
     return f"o projeto não compila com o Java {java}, mesmo sem o scip-java; confira o `JAVA_HOME`"
 
 
-def check_indice(args):
-    if not args.repo:
-        return "aviso", ["não conferido: faltou `--repo`"], ""
+@contextlib.contextmanager
+def indexed(path, mvn_arg, public):
+    """Compila um clone temporário e entrega (pasta do projeto, fontes commitadas, conteúdo do índice)."""
     if os.name == "nt":
         raise Failure("o scip-java usa scripts bash; no Windows, rode este comando dentro do WSL")
-    folder = Path(args.repo).expanduser().resolve()
+    folder = Path(path).expanduser().resolve()
     top = run(["git", "-C", str(folder), "rev-parse", "--show-toplevel"], 60)
     if top.returncode:
-        raise Failure("`--repo` precisa estar dentro de um repo git", tail(top))
+        raise Failure("o caminho precisa estar dentro de um repo git", tail(top))
     root = Path(top.stdout.strip()).resolve()
     listed = run(["git", "-C", str(folder), "ls-tree", "-r", "-z", "--name-only", "HEAD"], 60).stdout.split("\0")
     sources = {f for f in listed if f.endswith(".java")
                and not f.endswith(("package-info.java", "module-info.java"))}
-    if not sources:
+    if not sources and not any(f.endswith(".proto") for f in listed):
         raise Failure("não há arquivo Java commitado nessa pasta")
     if "pom.xml" not in listed:
         poms = [f for f in listed if f.endswith("/pom.xml")]
         if poms:
-            raise Failure("não há `pom.xml` nessa pasta, mas há em subpastas; passe uma delas em `--repo`",
+            raise Failure("não há `pom.xml` nessa pasta, mas há em subpastas; passe uma delas",
                           "\n".join(poms[:20]))
         raise Failure("esta versão só indexa projetos Maven, e não há `pom.xml` commitado nessa pasta")
-    public, state = [], "ok"
     if run(["git", "-C", str(folder), "status", "--porcelain", "."], 60).stdout.strip():
         public.append("há mudanças não commitadas, que não entraram no índice")
     if (root / ".gitmodules").exists():
@@ -280,7 +285,7 @@ def check_indice(args):
         if int(java.split(".")[0]) < 17:
             raise Failure(f"o Maven usa o Java {java}, e o scip-java precisa do 17 ou mais novo")
         public.insert(0, f"Java usado pelo Maven: {java}")
-        goals = ["-B", "-DskipTests", *args.mvn_arg, "clean", "test-compile"]
+        goals = ["-B", "-DskipTests", *mvn_arg, "clean", "test-compile"]
         r = run(["java", "-cp", scip_classpath(maven), "org.scip_code.scip_java.ScipJava", "index",
                  "--build-tool=maven", "--output", str(index), "--", *goals], 1800, cwd=project, env=env)
         # o scip-java pode terminar com código 0 sem gerar o índice
@@ -288,23 +293,31 @@ def check_indice(args):
             plain = run([maven, *goals], 1800, cwd=project, env=env)
             raise Failure("\n  ".join([explain(r, plain, java), *public]),
                           build_errors(plain if plain.returncode else r, project))
+        yield project, sources, index.read_bytes()
+
+
+def check_indice(args):
+    if not args.repo:
+        return "aviso", ["não conferido: faltou `--repo`"], ""
+    public = []
+    with indexed(args.repo, args.mvn_arg, public) as (project, sources, data):
         try:
-            indexed = indexed_files(index.read_bytes())
+            covered = indexed_files(data)
         except ValueError as e:
             raise Failure(str(e))
-        missing = sorted(f for f in sources - indexed if has_code(project / f))
-    empty = len(sources - indexed) - len(missing)
-    sources = (sources & indexed) | set(missing)
+        if not sources:
+            raise Failure("não há arquivo Java commitado nessa pasta")
+        missing = sorted(f for f in sources - covered if has_code(project / f))
+    empty = len(sources - covered) - len(missing)
+    sources = (sources & covered) | set(missing)
     if len(missing) == len(sources):
         raise Failure("o índice foi gerado, mas não cobre nenhum arquivo Java do projeto")
     public.append(f"{len(sources) - len(missing)} de {len(sources)} arquivos Java no índice")
     if empty:
         public.append(f"{empty} arquivo(s) Java sem código, só com comentários, não entraram na conta")
-    detail = ""
     if missing:
-        state = "aviso"
-        detail = "fora do índice:\n" + "\n".join(missing[:50])
-    return state, public, detail
+        return "aviso", public, "fora do índice:\n" + "\n".join(missing[:50])
+    return "ok", public, ""
 
 
 CHECKS = {"grok": check_grok, "gasto": check_gasto, "indice": check_indice}
@@ -333,14 +346,77 @@ def check(args):
     return int(failed)
 
 
+def build_graph(args):
+    projects, names = [], set()
+    for path in args.repos:
+        name = Path(path).expanduser().resolve().name
+        if name in names:
+            print(f"dois projetos com o nome {name}")
+            return 1
+        names.add(name)
+        print(f"indexando {name}...", flush=True)
+        public = []
+        try:
+            with indexed(path, args.mvn_arg, public) as (project, _, data):
+                projects.append(graph.Project(name, data, project, fields))
+        except (Failure, ValueError) as e:  # grafo sem um dos repos daria uma resposta errada
+            print(f"{name}: {e}\n{getattr(e, 'detail', '')}\nO grafo não foi alterado.")
+            return 1
+        for line in public:
+            print(f"  {line}")
+    points, joined, notes = graph.save(HOME / "grafo.db", projects)
+    show = lambda p: f"{p.repo} {p.file}:{p.line}"
+    print(f"\n{len(points)} pontos de entrada e saída, {len(joined)} ligações")
+    for a, b in joined:
+        print(f"  {a.kind} {a.key}\n    {show(a)}\n    {show(b)}")
+    for reason in ("não resolvido", "ambíguo", "sem destino nestes repos", "sem origem nestes repos"):
+        chosen = [p for why, p in notes if why == reason]
+        if chosen:
+            print(f"\n{reason}: {len(chosen)}")
+        for p in chosen:
+            print(f"  {p.kind} {p.key or p.raw}  {show(p)}")
+    print(f"\nGrafo: {HOME / 'grafo.db'}")
+    return 0
+
+
+def show_impact(args):
+    path = HOME / "grafo.db"
+    if not path.exists():
+        print("ainda não há grafo; rode `factory.py grafo` com os seus repos")
+        return 1
+    with contextlib.closing(sqlite3.connect(path)) as db:
+        symbols = graph.find(db, args.symbol)
+        if not symbols:
+            print(f"não achei `{args.symbol}` no grafo; use Classe ou Classe#metodo")
+            return 1
+        for symbol in symbols:
+            print(symbol)
+            affected = graph.impact(db, symbol)
+            for distance, repo, file, line, method, why in affected:
+                print(f"{'  ' * distance}{method}  {repo} {file}:{line}  ({why})")
+            if not affected:
+                print("  ninguém nestes repos usa")
+    return 0
+
+
 def main(argv):
     parser = argparse.ArgumentParser(prog="factory")
-    command = parser.add_subparsers(dest="command", required=True).add_parser("check")
+    commands = parser.add_subparsers(dest="command", required=True)
+    command = commands.add_parser("grafo", help="indexa os repos e liga Kafka, REST e gRPC")
+    command.add_argument("repos", nargs="+", metavar="CAMINHO")
+    command.add_argument("--mvn-arg", action="append", default=[])
+    command.set_defaults(run=build_graph)
+    command = commands.add_parser("impacto", help="mostra quem é afetado por uma mudança")
+    command.add_argument("symbol", metavar="Classe#metodo")
+    command.set_defaults(run=show_impact)
+    command = commands.add_parser("check", help="confere a máquina")
+    command.set_defaults(run=check)
     command.add_argument("--repo", help="pasta de um projeto Maven dentro de um repo git")
     command.add_argument("--model", action="append", default=[], help="modelo a testar; pode repetir")
     command.add_argument("--mvn-arg", action="append", default=[], help="argumento extra do Maven, como --mvn-arg=-Pdev")
     command.add_argument("--skip", action="append", default=[], choices=CHECKS)
-    return check(parser.parse_args(argv))
+    args = parser.parse_args(argv)
+    return args.run(args)
 
 
 if __name__ == "__main__":
