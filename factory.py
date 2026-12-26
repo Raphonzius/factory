@@ -318,6 +318,28 @@ def scip_env(lib, tmp, project, env):
                      "FACTORY_SCIP_JVM": " ".join(jvm)}
 
 
+def jars_of_classes(tmp):
+    """No Windows, o scip-java 0.14.2 só reconhece de que projeto é uma classe se ela estiver em um jar.
+
+    Faz um jar com os nomes das classes de cada pasta compilada, com o pom.xml do projeto ao lado.
+    """
+    options = tmp / "scip" / "javacopts.txt"
+    lines = [line.strip('"').replace("\\\\", "\\") for line in options.read_text(encoding="utf-8").splitlines()]
+    added = []
+    for number, folder in enumerate(sorted({b for a, b in zip(lines, lines[1:]) if a == "-d"})):
+        folder = Path(folder)
+        pom = next((p / "pom.xml" for p in folder.parents if (p / "pom.xml").exists()), None)
+        if pom:
+            jar = tmp / f"classes-{number}.jar"
+            shutil.copy(pom, jar.with_suffix(".pom"))
+            with zipfile.ZipFile(jar, "w") as names:
+                for file in long_path(folder).rglob("*.class"):
+                    names.writestr(file.relative_to(long_path(folder)).as_posix(), "")
+            added += ["-classpath", jar.as_posix()]
+    with options.open("a", encoding="utf-8") as out:
+        out.write("".join(f"{line}\n" for line in added))
+
+
 def long_path(path):
     """No Windows, o prefixo permite caminhos com mais de 260 letras."""
     return Path(f"\\\\?\\{path}") if os.name == "nt" else path
@@ -385,6 +407,8 @@ def indexed(path, mvn_arg, public):
         command, scip = scip_env(lib, tmp, project, env)
         r = run([maven, "-Dmaven.compiler.useIncrementalCompilation=false", "-Dmaven.compiler.compilerId=javac",
                  f"-Dmaven.compiler.executable={command}", "-Dmaven.compiler.fork=true", *goals], 1800, cwd=project, env=scip)
+        if os.name == "nt" and (tmp / "scip" / "javacopts.txt").exists():
+            jars_of_classes(tmp)
         if r.returncode == 0:
             r = run(["javac", "-proc:none", "-encoding", "UTF-8", "-cp", str(lib / "*"), "-d", str(tmp / "correcao"),
                      str(Path(__file__).resolve().with_name("ScipWriter.java"))], 300, env=env)

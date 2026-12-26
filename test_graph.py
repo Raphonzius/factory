@@ -175,6 +175,10 @@ class Examples(unittest.TestCase):
             ("REST", "POST /api/cobrancas/lote", "LoteClient#reenviar", "CobrancaApi#lote"),
             ("gRPC", "credito.v1.Credito/consultar", "Consultas#credito", "CreditoService#consultar")})
 
+    def test_each_class_belongs_to_its_project(self):
+        (symbol,) = graph.find(self.db, "Calculo")
+        self.assertEqual(symbol, "maven/exemplo/cobranca exemplo/cobranca/Calculo#")
+
     def test_unknown_names_are_listed(self):
         found = {graph.readable(m) for (m,) in self.db.execute(
             "select metodo from aviso join ponto on ponto=id where motivo='não resolvido'")}
