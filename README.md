@@ -6,16 +6,23 @@ Em construção. Já existem a etapa 0, que confere se a máquina tem o que a fa
 
 ## Etapa 0: conferir a máquina
 
-Precisa de Python 3.10, git, Maven ou o `mvnw` do projeto, JDK 17 ou mais novo, Node 22.15 ou mais novo e do comando `grok` já com login. No Windows, rode dentro do WSL, porque o indexador usa scripts bash.
+Precisa de Python 3.10, git, Maven ou o `mvnw` do projeto, JDK 17 ou mais novo, Node 22.15 ou mais novo e do comando `grok` já com login. Funciona no Windows, no Linux e no WSL. O macOS ainda não foi testado.
 
 ```bash
 python3 factory.py check --repo ~/caminho/do/repo
 ```
 
+No Windows, use `python` no lugar de `python3`. Se o `grok` ou o `agent` só existe no WSL, rode essa checagem por lá, a partir da mesma pasta:
+
+```bat
+python factory.py check --repo C:\caminho\do\repo --skip grok
+wsl bash -lic "python3 factory.py check --skip gasto --skip indice"
+```
+
 | Checagem | O que faz | Passa quando |
 |---|---|---|
-| `grok` | Lista os modelos e faz uma chamada curta e paga, em uma pasta vazia | A saída traz o custo e o uso de tokens |
-| `gasto` | Soma os últimos 30 dias por modelo e por tipo de tarefa, com o [codeburn](https://github.com/getagentseal/codeburn) | O relatório é gerado |
+| `grok` | Lista os modelos e faz uma chamada curta e paga, em uma pasta vazia | A saída traz o custo e o uso de tokens. Sem o `grok`, usa o `agent`, o comando do Cursor, que não informa o custo e por isso sempre dá `aviso` |
+| `gasto` | Soma os últimos 30 dias do aplicativo e do comando, por modelo e por tipo de tarefa, com o [codeburn](https://github.com/getagentseal/codeburn) | O relatório traz o uso cobrado |
 | `indice` | Compila um clone temporário do repo e gera o índice com o [scip-java](https://github.com/scip-code/scip-java) | O índice cobre os arquivos Java |
 
 O `--repo` pode ser uma subpasta do repo git, desde que ela tenha um `pom.xml`. O índice é feito com o mesmo Java que o Maven usa. Se o projeto pede outra versão, escolha com `JAVA_HOME`:
@@ -40,7 +47,7 @@ A compilação roda com as permissões do seu usuário, como um `mvn compile` no
 
 - O seu repo não é alterado, e nenhum código vai para o Grok.
 - O script baixa o codeburn do npm e o scip-java do repositório Maven configurado. A compilação baixa as dependências do projeto.
-- O codeburn busca preços de modelos na internet. Se você usa o aplicativo do Grok Build, ele também baixa o seu próprio uso com o login do aplicativo. Para impedir isso, defina `CODEBURN_CURSOR_SYNC=0`.
+- O codeburn busca preços de modelos na internet. Se você usa o aplicativo do Grok Build, que se chamava Cursor, ele também baixa de cursor.com o seu próprio uso, com o login que o aplicativo guardou. Para impedir isso, defina `CODEBURN_CURSOR_SYNC=0`. Nesse caso, ou se o login não puder ser lido, importe o CSV do seu painel com `npx codeburn@0.9.29 import cursor ARQUIVO.csv`.
 - O arquivo `~/.factory/check/resumo.txt` traz versões, modelos, valores e contagens. Ele não traz caminhos, nomes de projeto nem código. Os erros completos aparecem só no terminal.
 
 ## Grafo entre repos

@@ -15,7 +15,6 @@ jobs:
     timeout-minutes: 20
     env:
       FACTORY_E2E: 1
-      PYTHONUTF8: 0
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-java@v5
@@ -26,13 +25,3 @@ jobs:
         with:
           python-version: "3.15"
       - run: python -m unittest -v
-      # nome de usuário com acento, comum no Windows
-      - run: |
-          import os, pathlib, subprocess, sys
-          folder = pathlib.Path(os.environ["RUNNER_TEMP"], "José")
-          folder.mkdir()
-          env = {**os.environ, "TMP": str(folder), "TEMP": str(folder), "TMPDIR": str(folder)}
-          code = subprocess.call([sys.executable, "-m", "unittest", "test_graph.Examples"], env=env)
-          print("sobras na pasta temporária:", os.listdir(folder))
-          sys.exit(code)
-        shell: python

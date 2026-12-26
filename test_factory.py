@@ -33,6 +33,14 @@ def scip(*paths):
 
 
 class Reading(unittest.TestCase):
+    def test_temporary_folder_with_long_and_read_only_paths_is_removed(self):
+        with factory.temporary() as tmp:
+            deep = factory.long_path(tmp) / ("a" * 100) / ("b" * 100) / ("c" * 100)
+            deep.mkdir(parents=True)
+            (deep / "x").write_text("")
+            (deep / "x").chmod(0o400)
+        self.assertFalse(tmp.exists())
+
     def test_cost_present(self):
         got = factory.read_stream([USAGE, json.dumps(END)])
         self.assertEqual((got["cost"], got["tokens"], got["per_response"]), (0.0123, 120, 1))
